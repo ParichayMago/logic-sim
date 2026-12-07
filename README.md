@@ -11,7 +11,7 @@ If the file you name doesn't exist yet, you get an empty canvas and Save writes 
 
 ## Using it
 
-- **Place a part:** pick a Switch, Clock, Lamp, gate (AND, NAND, OR, NOR, XOR, XNOR, NOT), D flip-flop or JK flip-flop
+- **Place a part:** pick a Switch, Clock, Constant 1 or 0, Lamp, gate (AND, NAND, OR, NOR, XOR, XNOR, NOT), D flip-flop or JK flip-flop
   in the toolbar, then click the canvas. Hold Shift to place several; Esc goes back to Select.
   Right-clicking empty canvas also offers a list of parts to place there.
 - **Wire:** drag from one pin to another, output to input or input to output. Dropping on
@@ -27,6 +27,8 @@ If the file you name doesn't exist yet, you get an empty canvas and Save writes 
   Wires also keep clear of the pins they don't connect to, so a wire running past a part
   never looks attached to it.
 - **Flip a switch:** click it. Lamps and wires update immediately; green means 1.
+- **Constants:** Constant 1 and Constant 0 parts give a fixed level to wire from, for inputs a
+  lab sheet ties high or low. Unlike a switch they can't be clicked, and they have no name.
 - **Clock:** click a clock to step it one edge (low to high, or high to low). Click the
   small play button on it to leave it running; click again to stop. Right-click offers
   Run/Stop and Step too. The Clock speed slider in the toolbar (0.25 to 10 Hz) sets the

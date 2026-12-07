@@ -329,3 +329,54 @@ fn jk_flip_flop_is_wired_and_clocked_through_the_ui() {
     click_at(&mut h, step);
     assert!(!lit(&h, q), "J = K = 1 toggles Q on the next rising edge");
 }
+
+#[test]
+fn constant_one_feeds_j_and_k_of_a_toggle_stage() {
+    let mut h = harness();
+    let clk = place(&mut h, ComponentKind::Clock, pos2(100.0, 100.0));
+    let one = place(&mut h, ComponentKind::High, pos2(100.0, 240.0));
+    let zero = place(&mut h, ComponentKind::Low, pos2(100.0, 340.0));
+    let ff = place(&mut h, ComponentKind::Jk, pos2(300.0, 200.0));
+    let q = place(&mut h, ComponentKind::Lamp, pos2(480.0, 180.0));
+    assert!(lit(&h, one) && !lit(&h, zero));
+
+    let wires = [
+        (
+            output_pin(&h, one),
+            pin_at(&h, ff, Pin::Input(ComponentKind::JK_J)),
+        ),
+        (
+            output_pin(&h, one),
+            pin_at(&h, ff, Pin::Input(ComponentKind::JK_K)),
+        ),
+        (
+            output_pin(&h, zero),
+            pin_at(&h, ff, Pin::Input(ComponentKind::JK_RESET)),
+        ),
+        (
+            output_pin(&h, clk),
+            pin_at(&h, ff, Pin::Input(ComponentKind::JK_CLK)),
+        ),
+        (
+            pin_at(&h, ff, Pin::Output(ComponentKind::JK_Q)),
+            input_pin(&h, q, 0),
+        ),
+    ];
+    for (from, to) in wires {
+        drag(&mut h, from, to);
+    }
+    assert_eq!(h.state().circuit.wires().len(), 5);
+
+    let step = clock_body(&h, clk);
+    let mut seen = Vec::new();
+    for _ in 0..4 {
+        click_at(&mut h, step);
+        click_at(&mut h, step);
+        seen.push(lit(&h, q));
+    }
+    assert_eq!(seen, [true, false, true, false]);
+
+    let at = body_center(&h, one);
+    click_at(&mut h, at);
+    assert!(lit(&h, one), "clicking a constant doesn't change it");
+}

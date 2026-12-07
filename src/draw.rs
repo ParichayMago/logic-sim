@@ -137,6 +137,21 @@ pub fn body(painter: &Painter, b: &Body<'_>) {
             );
         }
         ComponentKind::Clock => clock_body(painter, b, stroke),
+        ComponentKind::High | ComponentKind::Low => {
+            painter.rect_filled(r, 4.0, BODY);
+            painter.rect_stroke(r, 4.0, stroke, StrokeKind::Inside);
+            painter.text(
+                r.center(),
+                Align2::CENTER_CENTER,
+                if b.kind == ComponentKind::High {
+                    "1"
+                } else {
+                    "0"
+                },
+                FontId::monospace(14.0),
+                level_color(b.value),
+            );
+        }
         ComponentKind::Dff | ComponentKind::Jk => {
             painter.rect_filled(r, 2.0, BODY);
             painter.rect_stroke(r, 2.0, stroke, StrokeKind::Inside);

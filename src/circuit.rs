@@ -28,13 +28,19 @@ pub enum ComponentKind {
     /// J = K = 0 holds Q, J = 1 alone sets it, K = 1 alone clears it, and both
     /// together toggle it.
     Jk,
+    /// A constant 1, for inputs the lab sheet ties high.
+    High,
+    /// A constant 0.
+    Low,
 }
 
 impl ComponentKind {
     /// In toolbar order.
-    pub const ALL: [Self; 12] = [
+    pub const ALL: [Self; 14] = [
         Self::Switch,
         Self::Clock,
+        Self::High,
+        Self::Low,
         Self::Lamp,
         Self::And,
         Self::Nand,
@@ -61,13 +67,15 @@ impl ComponentKind {
             Self::Clock => "Clock",
             Self::Dff => "D flip-flop",
             Self::Jk => "JK flip-flop",
+            Self::High => "Constant 1",
+            Self::Low => "Constant 0",
         }
     }
 
     /// How many inputs a new part of this kind has.
     pub fn input_count(self) -> usize {
         match self {
-            Self::Switch | Self::Clock => 0,
+            Self::Switch | Self::Clock | Self::High | Self::Low => 0,
             Self::Lamp | Self::Not => 1,
             Self::And | Self::Or | Self::Xor | Self::Nand | Self::Nor | Self::Xnor => 2,
             Self::Dff => 3,
@@ -87,7 +95,10 @@ impl ComponentKind {
     /// Parts whose output is computed from their inputs (or, for a flip-flop
     /// or a latch made of gates, remembered), as opposed to set by the user.
     pub fn is_gate(self) -> bool {
-        !matches!(self, Self::Switch | Self::Lamp | Self::Clock)
+        !matches!(
+            self,
+            Self::Switch | Self::Lamp | Self::Clock | Self::High | Self::Low
+        )
     }
 
     /// Parts the user sets by hand, whose level is saved in `switch_on`.
@@ -141,6 +152,8 @@ impl ComponentKind {
     fn evaluate(self, inputs: &[bool], switch_on: bool) -> bool {
         match self {
             Self::Switch | Self::Clock => switch_on,
+            Self::High => true,
+            Self::Low => false,
             Self::Dff | Self::Jk => unreachable!("flip-flops are updated by clock edges"),
             Self::Lamp => inputs[0],
             Self::And => inputs.iter().all(|&i| i),
@@ -1560,5 +1573,54 @@ mod tests {
         let expected: Vec<usize> = (0..18).map(|n| n % 16).collect();
         assert_eq!(seen, expected);
         assert!(c.is_stable());
+    }
+
+    #[test]
+    fn constants_drive_inputs_and_cannot_be_changed() {
+        let mut c = Circuit::new();
+        let one = c.add(ComponentKind::High, Pos2::ZERO);
+        let zero = c.add(ComponentKind::Low, Pos2::ZERO);
+        let on = c.add(ComponentKind::Lamp, Pos2::ZERO);
+        let off = c.add(ComponentKind::Lamp, Pos2::ZERO);
+        c.connect(output(one), input(on, 0)).unwrap();
+        c.connect(output(zero), input(off, 0)).unwrap();
+        assert!(lit(&c, on) && !lit(&c, off));
+
+        let revision = c.revision();
+        for id in [one, zero] {
+            c.toggle_switch(id);
+            c.set_switch(id, true);
+            c.step_clock(id);
+            c.tick_clock(id);
+        }
+        assert!(lit(&c, on) && !lit(&c, off));
+        assert_eq!(c.revision(), revision, "nothing to edit");
+        assert_eq!(
+            c.component(one).unwrap().label,
+            "",
+            "constants have no name"
+        );
+        assert!(c.connect(output(one), input(zero, 0)).is_err(), "no inputs");
+    }
+
+    #[test]
+    fn a_constant_one_on_j_and_k_makes_a_toggle_stage() {
+        let mut c = Circuit::new();
+        let clk = c.add(ComponentKind::Clock, Pos2::ZERO);
+        let one = c.add(ComponentKind::High, Pos2::ZERO);
+        let ff = c.add(ComponentKind::Jk, Pos2::ZERO);
+        c.connect(output(one), input(ff, ComponentKind::JK_J))
+            .unwrap();
+        c.connect(output(one), input(ff, ComponentKind::JK_K))
+            .unwrap();
+        c.connect(output(clk), input(ff, ComponentKind::JK_CLK))
+            .unwrap();
+        let mut q_after_each_rise = Vec::new();
+        for _ in 0..4 {
+            c.step_clock(clk);
+            c.step_clock(clk);
+            q_after_each_rise.push(c.component(ff).unwrap().value());
+        }
+        assert_eq!(q_after_each_rise, [true, false, true, false]);
     }
 }

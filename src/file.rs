@@ -333,8 +333,8 @@ mod tests {
         }
         let json = to_json(&c);
         for name in [
-            "switch", "clock", "lamp", "and", "nand", "or", "nor", "xor", "xnor", "not", "dff",
-            "jk",
+            "switch", "clock", "high", "low", "lamp", "and", "nand", "or", "nor", "xor", "xnor",
+            "not", "dff", "jk",
         ] {
             assert!(json.contains(&format!("\"kind\": \"{name}\"")), "{name}");
         }
@@ -574,6 +574,31 @@ mod tests {
             "the file is damaged: part 4 can't have 2 inputs"
         );
         assert!(from_json(&with("nor", 3)).is_ok());
+    }
+
+    #[test]
+    fn constants_round_trip_without_saving_an_output() {
+        let mut c = Circuit::new();
+        let one = c.add(ComponentKind::High, pos2(0.0, 0.0));
+        let zero = c.add(ComponentKind::Low, pos2(0.0, 40.0));
+        let on = c.add(ComponentKind::Lamp, pos2(100.0, 0.0));
+        let off = c.add(ComponentKind::Lamp, pos2(100.0, 40.0));
+        let out = |component| {
+            Pin::Output(OutputPin {
+                component,
+                index: 0,
+            })
+        };
+        let inp = |component, index| Pin::Input(InputPin { component, index });
+        c.connect(out(one), inp(on, 0)).unwrap();
+        c.connect(out(zero), inp(off, 0)).unwrap();
+
+        let json = to_json(&c);
+        assert!(json.contains("\"kind\": \"high\"") && json.contains("\"kind\": \"low\""));
+        assert!(!json.contains("\"output\": true"), "{json}");
+        let loaded = from_json(&json).unwrap();
+        let values: Vec<_> = loaded.components().iter().map(|x| x.value()).collect();
+        assert_eq!(values, [true, false, true, false]);
     }
 
     #[test]

@@ -16,6 +16,7 @@ pub fn body_size(kind: ComponentKind) -> Vec2 {
         ComponentKind::Nand | ComponentKind::Nor | ComponentKind::Xnor => vec2(60.0, 40.0),
         ComponentKind::Not | ComponentKind::Switch | ComponentKind::Lamp => vec2(40.0, 40.0),
         ComponentKind::Clock => vec2(50.0, 40.0),
+        ComponentKind::High | ComponentKind::Low => vec2(30.0, 20.0),
         ComponentKind::Dff => vec2(60.0, 60.0),
         ComponentKind::Jk => vec2(60.0, 80.0),
     }
