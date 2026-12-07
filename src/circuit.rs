@@ -152,12 +152,14 @@ pub struct Circuit {
     next_id: u64,
     stable: bool,
     revision: u64,
+    next_revision: u64,
 }
 
 impl Circuit {
     pub fn new() -> Self {
         Self {
             stable: true,
+            next_revision: 1,
             ..Default::default()
         }
     }
@@ -183,14 +185,28 @@ impl Circuit {
         self.stable
     }
 
-    /// Goes up on every change that would be saved, so callers can tell
-    /// whether the circuit differs from the copy on disk.
+    /// Changes on every edit that would be saved, so callers can tell whether
+    /// the circuit differs from the copy on disk. Each edit gets a number never
+    /// used before, also across copies linked by [`Self::continue_from`].
     pub fn revision(&self) -> u64 {
         self.revision
     }
 
+    /// Makes later edits to this copy (say, an earlier snapshot being restored
+    /// by undo) take revision numbers and part ids that `other` hasn't used,
+    /// so neither can be mistaken for something in `other`'s history.
+    pub fn continue_from(&mut self, other: &Circuit) {
+        self.next_revision = self.next_revision.max(other.next_revision);
+        self.next_id = self.next_id.max(other.next_id);
+    }
+
+    fn bump_revision(&mut self) {
+        self.revision = self.next_revision;
+        self.next_revision += 1;
+    }
+
     fn changed(&mut self) {
-        self.revision += 1;
+        self.bump_revision();
         self.simulate();
     }
 
@@ -229,7 +245,7 @@ impl Circuit {
             && c.pos != pos
         {
             c.pos = pos;
-            self.revision += 1;
+            self.bump_revision();
         }
     }
 
@@ -239,7 +255,7 @@ impl Circuit {
             && c.label != label
         {
             c.label = label;
-            self.revision += 1;
+            self.bump_revision();
         }
     }
 
@@ -261,9 +277,9 @@ impl Circuit {
     }
 
     pub fn clear(&mut self) {
-        let revision = self.revision + 1;
-        *self = Self::new();
-        self.revision = revision;
+        let old = std::mem::replace(self, Self::new());
+        self.continue_from(&old);
+        self.bump_revision();
     }
 
     fn pin_exists(&self, pin: Pin) -> bool {
@@ -608,6 +624,27 @@ mod tests {
             "S = R = 1 forces both outputs low"
         );
         assert!(c.is_stable());
+    }
+
+    #[test]
+    fn restored_snapshots_never_reuse_revisions_or_ids() {
+        let mut c = Circuit::new();
+        let first = c.add(ComponentKind::Switch, Pos2::ZERO);
+        let snapshot = c.clone();
+        let later = c.add(ComponentKind::Lamp, Pos2::ZERO);
+        let later_revision = c.revision();
+
+        let mut restored = snapshot.clone();
+        restored.continue_from(&c);
+        assert_eq!(
+            restored.revision(),
+            snapshot.revision(),
+            "restoring isn't an edit"
+        );
+        let again = restored.add(ComponentKind::Lamp, Pos2::ZERO);
+        assert_ne!(restored.revision(), later_revision);
+        assert_ne!(again, later);
+        assert_ne!(again, first);
     }
 
     #[test]

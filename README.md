@@ -19,6 +19,9 @@ If the file you name doesn't exist yet, you get an empty canvas and Save writes 
 - **Flip a switch:** click it. Lamps and wires update immediately; green means 1.
 - **Move:** drag a part (it snaps to the grid). Drag empty space to pan.
 - **Delete:** click a part or wire and press Del (or the Delete button), or right-click it.
+- **Undo:** Ctrl+Z undoes, Ctrl+Shift+Z or Ctrl+Y redoes (also in the Edit menu). Every
+  edit can be undone, including flipping switches; flips made one after another undo
+  together. New and Open start a fresh history.
 - **Files:** the File menu has New (Ctrl+N), Open (Ctrl+O), Save (Ctrl+S), Save As
   (Ctrl+Shift+S) and Quit (Ctrl+Q). The window title shows the file name, with a `*` while
   there are unsaved changes. New, Open, Quit and closing the window ask before throwing

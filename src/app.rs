@@ -9,6 +9,7 @@ use egui_file_dialog::{DialogState, FileDialog};
 use crate::circuit::{Circuit, ComponentId, ComponentKind, InputPin, Pin};
 use crate::draw;
 use crate::file;
+use crate::history::History;
 use crate::layout::{self, GRID, PIN_HIT_RADIUS};
 
 const NEW: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::N);
@@ -17,6 +18,10 @@ const SAVE: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::S)
 const SAVE_AS: KeyboardShortcut =
     KeyboardShortcut::new(Modifiers::COMMAND.plus(Modifiers::SHIFT), Key::S);
 const QUIT: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::Q);
+const UNDO: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::Z);
+const REDO: KeyboardShortcut =
+    KeyboardShortcut::new(Modifiers::COMMAND.plus(Modifiers::SHIFT), Key::Z);
+const REDO_ALT: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::Y);
 const FILE_FILTER: &str = "Circuits";
 const MAX_NAME_CHARS: usize = 24;
 
@@ -103,6 +108,10 @@ pub struct LogicSimApp {
     error: Option<String>,
     shown_title: String,
     quitting: bool,
+
+    history: History,
+    /// The change waiting to be recorded in `history` only flipped switches.
+    pending_flips: bool,
 }
 
 impl Default for LogicSimApp {
@@ -128,6 +137,8 @@ impl Default for LogicSimApp {
             error: None,
             shown_title: String::new(),
             quitting: false,
+            history: History::new(&Circuit::new()),
+            pending_flips: false,
         }
     }
 }
@@ -157,7 +168,7 @@ impl LogicSimApp {
     pub fn show(&mut self, ui: &mut Ui) {
         self.handle_close_request(ui);
         if !self.modal_open() {
-            self.handle_file_shortcuts(ui);
+            self.handle_shortcuts(ui);
         }
 
         egui::Panel::top("toolbar").show(ui, |ui| self.toolbar(ui));
@@ -167,6 +178,11 @@ impl LogicSimApp {
         self.file_dialog_ui(ui);
         self.unsaved_prompt_ui(ui);
         self.error_ui(ui);
+
+        if self.drag == Drag::None {
+            self.history.record(&self.circuit, self.pending_flips);
+            self.pending_flips = false;
+        }
 
         let title = self.title();
         if title != self.shown_title {
@@ -214,6 +230,7 @@ impl LogicSimApp {
                 self.circuit = circuit;
                 self.path = Some(path);
                 self.reset_view();
+                self.history.reset(&self.circuit);
             }
             Err(e) => {
                 self.error = Some(format!(
@@ -276,6 +293,7 @@ impl LogicSimApp {
                 self.saved_revision = self.circuit.revision();
                 self.path = None;
                 self.reset_view();
+                self.history.reset(&self.circuit);
             }
             Discard::Open => {
                 self.point_dialog_at_current_folder();
@@ -351,11 +369,53 @@ impl LogicSimApp {
         }
     }
 
-    fn handle_file_shortcuts(&mut self, ui: &Ui) {
-        // Ctrl+Shift+S first: Ctrl+S would also match it.
+    pub fn can_undo(&self) -> bool {
+        self.history.can_undo() || self.circuit.revision() != self.history.committed_revision()
+    }
+
+    pub fn can_redo(&self) -> bool {
+        self.history.can_redo()
+    }
+
+    pub fn undo(&mut self) {
+        self.step_history(|history, circuit| history.undo(circuit));
+    }
+
+    pub fn redo(&mut self) {
+        self.step_history(|history, circuit| history.redo(circuit));
+    }
+
+    fn step_history(&mut self, step: impl FnOnce(&mut History, &mut Circuit) -> bool) {
+        if self.drag != Drag::None {
+            return;
+        }
+        self.finish_rename(true);
+        self.history.record(&self.circuit, self.pending_flips);
+        self.pending_flips = false;
+        if step(&mut self.history, &mut self.circuit) {
+            self.context = None;
+            if self.selection.is_some_and(|s| !self.selection_exists(s)) {
+                self.selection = None;
+            }
+        }
+    }
+
+    fn handle_shortcuts(&mut self, ui: &Ui) {
+        // Shift variants first: Ctrl+S would also match Ctrl+Shift+S.
         let [save_as, save, new, open, quit] = ui.input_mut(|i| {
             [SAVE_AS, SAVE, NEW, OPEN, QUIT].map(|shortcut| i.consume_shortcut(&shortcut))
         });
+        // While a name is being edited, Ctrl+Z belongs to the text box.
+        if self.rename.is_none() {
+            let [redo, redo_alt, undo] = ui.input_mut(|i| {
+                [REDO, REDO_ALT, UNDO].map(|shortcut| i.consume_shortcut(&shortcut))
+            });
+            if redo || redo_alt {
+                self.redo();
+            } else if undo {
+                self.undo();
+            }
+        }
         if save_as {
             self.show_save_dialog(None);
         } else if save {
@@ -390,6 +450,18 @@ impl LogicSimApp {
         ui.separator();
         if item(ui, "Quit", &QUIT) {
             self.request(Discard::Quit);
+        }
+    }
+
+    fn edit_menu(&mut self, ui: &mut Ui) {
+        let format = |shortcut| ui.ctx().format_shortcut(shortcut);
+        let undo = egui::Button::new("Undo").shortcut_text(format(&UNDO));
+        let redo = egui::Button::new("Redo").shortcut_text(format(&REDO));
+        if ui.add_enabled(self.can_undo(), undo).clicked() {
+            self.undo();
+        }
+        if ui.add_enabled(self.can_redo(), redo).clicked() {
+            self.redo();
         }
     }
 
@@ -472,6 +544,7 @@ impl LogicSimApp {
     fn toolbar(&mut self, ui: &mut Ui) {
         ui.horizontal(|ui| {
             ui.menu_button("File", |ui| self.file_menu(ui));
+            ui.menu_button("Edit", |ui| self.edit_menu(ui));
             ui.separator();
             let select = ui
                 .add(egui::Button::selectable(
@@ -741,6 +814,7 @@ impl LogicSimApp {
                     self.selection = match hovered {
                         Some(Hit::Body(id)) => {
                             self.circuit.toggle_switch(id);
+                            self.pending_flips = true;
                             Some(Selection::Component(id))
                         }
                         Some(Hit::Label(id)) => Some(Selection::Component(id)),
