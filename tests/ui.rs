@@ -1,95 +1,12 @@
 //! Drives the real UI with pointer and keyboard events.
 
-use egui::{Key, Pos2, pos2};
-use egui_kittest::Harness;
+mod common;
+
+use common::*;
+use egui::{Key, pos2};
 use egui_kittest::kittest::Queryable;
-use logic_sim::LogicSimApp;
-use logic_sim::app::{Selection, Tool};
-use logic_sim::circuit::{ComponentId, ComponentKind, InputPin, OutputPin};
-use logic_sim::layout;
-
-fn harness() -> Harness<'static, LogicSimApp> {
-    let mut h = Harness::builder().with_size([900.0, 600.0]).build_ui_state(
-        |ui, app: &mut LogicSimApp| app.show(ui),
-        LogicSimApp::default(),
-    );
-    h.run();
-    h
-}
-
-fn click_at(h: &mut Harness<'_, LogicSimApp>, p: Pos2) {
-    h.hover_at(p);
-    h.run();
-    h.drag_at(p);
-    h.run();
-    h.drop_at(p);
-    h.run();
-}
-
-fn drag(h: &mut Harness<'_, LogicSimApp>, from: Pos2, to: Pos2) {
-    h.hover_at(from);
-    h.run();
-    h.drag_at(from);
-    h.run();
-    for i in 1..=4 {
-        h.hover_at(from + (to - from) * (i as f32 / 4.0));
-        h.run();
-    }
-    h.drop_at(to);
-    h.run();
-}
-
-/// Places a part from the toolbar with its body centred on canvas point `at`.
-fn place(h: &mut Harness<'_, LogicSimApp>, kind: ComponentKind, at: Pos2) -> ComponentId {
-    h.get_by_label(kind.name()).click();
-    h.run();
-    assert_eq!(h.state().tool, Tool::Place(kind));
-    let screen = h.state().to_screen(at);
-    click_at(h, screen);
-    assert_eq!(h.state().tool, Tool::Select, "placing returns to Select");
-    h.state().circuit.components().last().unwrap().id
-}
-
-fn output_pin(h: &Harness<'_, LogicSimApp>, id: ComponentId) -> Pos2 {
-    let c = h.state().circuit.component(id).unwrap();
-    h.state().to_screen(layout::output_pin_pos(c, 0))
-}
-
-fn input_pin(h: &Harness<'_, LogicSimApp>, id: ComponentId, index: usize) -> Pos2 {
-    let c = h.state().circuit.component(id).unwrap();
-    h.state().to_screen(layout::input_pin_pos(c, index))
-}
-
-fn body_center(h: &Harness<'_, LogicSimApp>, id: ComponentId) -> Pos2 {
-    let c = h.state().circuit.component(id).unwrap();
-    h.state().to_screen(layout::body_rect(c).center())
-}
-
-fn lit(h: &Harness<'_, LogicSimApp>, id: ComponentId) -> bool {
-    h.state().circuit.component(id).unwrap().value()
-}
-
-struct XorLab {
-    a: ComponentId,
-    b: ComponentId,
-    gate: ComponentId,
-    lamp: ComponentId,
-}
-
-/// Builds A, B -> XOR -> Y1 entirely through the UI.
-fn build_xor_lab(h: &mut Harness<'_, LogicSimApp>) -> XorLab {
-    let a = place(h, ComponentKind::Switch, pos2(100.0, 100.0));
-    let b = place(h, ComponentKind::Switch, pos2(100.0, 220.0));
-    let gate = place(h, ComponentKind::Xor, pos2(280.0, 160.0));
-    let lamp = place(h, ComponentKind::Lamp, pos2(440.0, 160.0));
-
-    drag(h, output_pin(h, a), input_pin(h, gate, 0));
-    // Wires can be drawn starting from either end.
-    drag(h, input_pin(h, gate, 1), output_pin(h, b));
-    drag(h, output_pin(h, gate), input_pin(h, lamp, 0));
-    assert_eq!(h.state().circuit.wires().len(), 3);
-    XorLab { a, b, gate, lamp }
-}
+use logic_sim::app::Selection;
+use logic_sim::circuit::{ComponentKind, InputPin, OutputPin};
 
 #[test]
 fn build_a_circuit_and_flip_switches() {

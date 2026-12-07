@@ -3,8 +3,11 @@ Logic sim: build clocked digital circuits on a canvas and watch their signals.
 ## Running
 
 ```sh
-cargo run --release
+cargo run --release                     # empty canvas
+cargo run --release -- half-adder.json  # open a saved circuit
 ```
+
+If the file you name doesn't exist yet, you get an empty canvas and Save writes it there.
 
 ## Using it
 
@@ -16,7 +19,10 @@ cargo run --release
 - **Flip a switch:** click it. Lamps and wires update immediately; green means 1.
 - **Move:** drag a part (it snaps to the grid). Drag empty space to pan.
 - **Delete:** click a part or wire and press Del (or the Delete button), or right-click it.
-  Canvas → Clear everything empties the canvas.
+- **Files:** the File menu has New (Ctrl+N), Open (Ctrl+O), Save (Ctrl+S), Save As
+  (Ctrl+Shift+S) and Quit (Ctrl+Q). The window title shows the file name, with a `*` while
+  there are unsaved changes. New, Open, Quit and closing the window ask before throwing
+  changes away.
 
 Switches are named A, B, C, … and lamps Y1, Y2, … in the order you place them.
 
@@ -24,11 +30,16 @@ The simulation settles the circuit after every change. Feedback loops that settl
 an SR latch built from OR and NOT gates, hold their state; a loop that never settles (a NOT
 feeding itself) shows a warning in the status bar.
 
+## File format
+
+Circuits are saved as readable JSON: each part's kind, position, label and switch state,
+and the wires between them. See the comment at the top of [`src/file.rs`](src/file.rs).
+
 ## Tests
 
 ```sh
 cargo test
 ```
 
-`src/circuit.rs` has the simulation tests; `tests/ui.rs` drives the app with simulated mouse
-and keyboard input.
+`src/circuit.rs` and `src/file.rs` have the simulation and file format tests; `tests/ui.rs`
+and `tests/files.rs` drive the app with simulated mouse and keyboard input.

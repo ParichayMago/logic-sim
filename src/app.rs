@@ -1,8 +1,23 @@
-use egui::{Color32, CursorIcon, Key, Painter, PointerButton, Pos2, Rect, Sense, Stroke, Ui, Vec2};
+use std::path::{Path, PathBuf};
+
+use egui::{
+    Color32, CursorIcon, Key, KeyboardShortcut, Modifiers, Painter, PointerButton, Pos2, Rect,
+    Sense, Stroke, Ui, Vec2, ViewportCommand,
+};
+use egui_file_dialog::{DialogState, FileDialog};
 
 use crate::circuit::{Circuit, ComponentId, ComponentKind, InputPin, Pin};
 use crate::draw;
+use crate::file;
 use crate::layout::{self, GRID, PIN_HIT_RADIUS};
+
+const NEW: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::N);
+const OPEN: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::O);
+const SAVE: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::S);
+const SAVE_AS: KeyboardShortcut =
+    KeyboardShortcut::new(Modifiers::COMMAND.plus(Modifiers::SHIFT), Key::S);
+const QUIT: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::Q);
+const FILE_FILTER: &str = "Circuits";
 
 const WIRE_HIT_DISTANCE: f32 = 5.0;
 
@@ -26,6 +41,31 @@ enum Hit {
     Wire(InputPin),
 }
 
+/// Actions that throw away the circuit being edited, so they ask about
+/// unsaved changes first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Discard {
+    New,
+    Open,
+    Quit,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DialogPurpose {
+    Open,
+    /// Save, then carry on with the action that asked for the save.
+    SaveAs {
+        then: Option<Discard>,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum UnsavedChoice {
+    Save,
+    DontSave,
+    Cancel,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Drag {
     None,
@@ -43,6 +83,15 @@ pub struct LogicSimApp {
     /// What was under the pointer when the context menu was opened, and where.
     context: Option<(Option<Hit>, Pos2)>,
     canvas_rect: Rect,
+
+    path: Option<PathBuf>,
+    saved_revision: u64,
+    file_dialog: FileDialog,
+    dialog_purpose: Option<DialogPurpose>,
+    unsaved_prompt: Option<Discard>,
+    error: Option<String>,
+    shown_title: String,
+    quitting: bool,
 }
 
 impl Default for LogicSimApp {
@@ -55,6 +104,18 @@ impl Default for LogicSimApp {
             drag: Drag::None,
             context: None,
             canvas_rect: Rect::NOTHING,
+            path: None,
+            saved_revision: 0,
+            file_dialog: FileDialog::new()
+                .add_file_filter_extensions(FILE_FILTER, vec!["json"])
+                .default_file_filter(FILE_FILTER)
+                .add_save_extension(FILE_FILTER, "json")
+                .default_save_extension(FILE_FILTER),
+            dialog_purpose: None,
+            unsaved_prompt: None,
+            error: None,
+            shown_title: String::new(),
+            quitting: false,
         }
     }
 }
@@ -66,10 +127,318 @@ impl eframe::App for LogicSimApp {
 }
 
 impl LogicSimApp {
+    /// Starts with the circuit in `path`. A file that doesn't exist yet gives an
+    /// empty canvas that saves to `path`; one that can't be read gives an empty,
+    /// untitled canvas and an error message.
+    pub fn open_file(path: impl Into<PathBuf>) -> Self {
+        let path = path.into();
+        let path = std::path::absolute(&path).unwrap_or(path);
+        let mut app = Self::default();
+        if path.exists() {
+            app.load(path);
+        } else {
+            app.path = Some(path);
+        }
+        app
+    }
+
     pub fn show(&mut self, ui: &mut Ui) {
+        self.handle_close_request(ui);
+        if !self.modal_open() {
+            self.handle_file_shortcuts(ui);
+        }
+
         egui::Panel::top("toolbar").show(ui, |ui| self.toolbar(ui));
         egui::Panel::bottom("status").show(ui, |ui| self.status_bar(ui));
         egui::CentralPanel::no_frame().show(ui, |ui| self.canvas(ui));
+
+        self.file_dialog_ui(ui);
+        self.unsaved_prompt_ui(ui);
+        self.error_ui(ui);
+
+        let title = self.title();
+        if title != self.shown_title {
+            ui.ctx()
+                .send_viewport_cmd(ViewportCommand::Title(title.clone()));
+            self.shown_title = title;
+        }
+        if self.quitting {
+            ui.ctx().send_viewport_cmd(ViewportCommand::Close);
+        }
+    }
+
+    /// The file being edited, if it has been saved or opened.
+    pub fn path(&self) -> Option<&Path> {
+        self.path.as_deref()
+    }
+
+    pub fn has_unsaved_changes(&self) -> bool {
+        self.circuit.revision() != self.saved_revision
+    }
+
+    pub fn title(&self) -> String {
+        let star = if self.has_unsaved_changes() { "*" } else { "" };
+        format!("{star}{} \u{2014} Logic Sim", self.file_name())
+    }
+
+    /// The message currently shown for a failed open or save.
+    pub fn error(&self) -> Option<&str> {
+        self.error.as_deref()
+    }
+
+    fn file_name(&self) -> String {
+        self.path.as_deref().and_then(Path::file_name).map_or_else(
+            || "Untitled".to_owned(),
+            |n| n.to_string_lossy().into_owned(),
+        )
+    }
+
+    /// Replaces the circuit with the one in `path`, without asking about
+    /// unsaved changes. On failure the current circuit stays and an error is shown.
+    pub fn load(&mut self, path: PathBuf) {
+        match file::load(&path) {
+            Ok(circuit) => {
+                self.saved_revision = circuit.revision();
+                self.circuit = circuit;
+                self.path = Some(path);
+                self.reset_view();
+            }
+            Err(e) => {
+                self.error = Some(format!(
+                    "Couldn't open \u{201c}{}\u{201d}: {e}.",
+                    path.display()
+                ));
+            }
+        }
+    }
+
+    /// Saves to `path` (adding `.json` if it has no extension) and makes it the
+    /// current file. Returns false and shows an error if writing fails.
+    pub fn save_as(&mut self, mut path: PathBuf) -> bool {
+        if path.extension().is_none() {
+            path.set_extension("json");
+        }
+        match file::save(&self.circuit, &path) {
+            Ok(()) => {
+                self.saved_revision = self.circuit.revision();
+                self.path = Some(path);
+                true
+            }
+            Err(e) => {
+                self.error = Some(format!(
+                    "Couldn't save \u{201c}{}\u{201d}: {e}.",
+                    path.display()
+                ));
+                false
+            }
+        }
+    }
+
+    fn reset_view(&mut self) {
+        self.selection = None;
+        self.drag = Drag::None;
+        self.context = None;
+        self.tool = Tool::Select;
+        self.pan = Vec2::ZERO;
+    }
+
+    fn modal_open(&self) -> bool {
+        self.unsaved_prompt.is_some()
+            || self.error.is_some()
+            || matches!(self.file_dialog.state(), DialogState::Open)
+    }
+
+    fn request(&mut self, action: Discard) {
+        if self.has_unsaved_changes() {
+            self.unsaved_prompt = Some(action);
+        } else {
+            self.discard(action);
+        }
+    }
+
+    fn discard(&mut self, action: Discard) {
+        match action {
+            Discard::New => {
+                self.circuit.clear();
+                self.saved_revision = self.circuit.revision();
+                self.path = None;
+                self.reset_view();
+            }
+            Discard::Open => {
+                self.point_dialog_at_current_folder();
+                self.file_dialog.pick_file();
+                self.dialog_purpose = Some(DialogPurpose::Open);
+            }
+            Discard::Quit => self.quitting = true,
+        }
+    }
+
+    fn save(&mut self, then: Option<Discard>) {
+        match self.path.clone() {
+            Some(path) => {
+                if self.save_as(path)
+                    && let Some(action) = then
+                {
+                    self.discard(action);
+                }
+            }
+            None => self.show_save_dialog(then),
+        }
+    }
+
+    fn show_save_dialog(&mut self, then: Option<Discard>) {
+        self.point_dialog_at_current_folder();
+        let name = match &self.path {
+            Some(_) => self.file_name(),
+            None => "circuit.json".to_owned(),
+        };
+        self.file_dialog.config_mut().default_file_name = name;
+        self.file_dialog.save_file();
+        self.dialog_purpose = Some(DialogPurpose::SaveAs { then });
+    }
+
+    fn point_dialog_at_current_folder(&mut self) {
+        if let Some(dir) = self.path.as_deref().and_then(Path::parent) {
+            self.file_dialog.config_mut().initial_directory = dir.to_path_buf();
+        }
+    }
+
+    fn file_dialog_picked(&mut self, path: PathBuf) {
+        match self.dialog_purpose.take() {
+            Some(DialogPurpose::Open) => self.load(path),
+            Some(DialogPurpose::SaveAs { then }) => {
+                if self.save_as(path)
+                    && let Some(action) = then
+                {
+                    self.discard(action);
+                }
+            }
+            None => {}
+        }
+    }
+
+    fn unsaved_choice(&mut self, choice: UnsavedChoice) {
+        let Some(action) = self.unsaved_prompt.take() else {
+            return;
+        };
+        match choice {
+            UnsavedChoice::Save => self.save(Some(action)),
+            UnsavedChoice::DontSave => self.discard(action),
+            UnsavedChoice::Cancel => {}
+        }
+    }
+
+    fn handle_close_request(&mut self, ui: &Ui) {
+        let close_requested = ui.input(|i| i.viewport().close_requested());
+        if close_requested && !self.quitting && self.has_unsaved_changes() {
+            ui.ctx().send_viewport_cmd(ViewportCommand::CancelClose);
+            self.unsaved_prompt = Some(Discard::Quit);
+        }
+    }
+
+    fn handle_file_shortcuts(&mut self, ui: &Ui) {
+        // Ctrl+Shift+S first: Ctrl+S would also match it.
+        let [save_as, save, new, open, quit] = ui.input_mut(|i| {
+            [SAVE_AS, SAVE, NEW, OPEN, QUIT].map(|shortcut| i.consume_shortcut(&shortcut))
+        });
+        if save_as {
+            self.show_save_dialog(None);
+        } else if save {
+            self.save(None);
+        } else if new {
+            self.request(Discard::New);
+        } else if open {
+            self.request(Discard::Open);
+        } else if quit {
+            self.request(Discard::Quit);
+        }
+    }
+
+    fn file_menu(&mut self, ui: &mut Ui) {
+        let item = |ui: &mut Ui, text: &str, shortcut: &KeyboardShortcut| {
+            let shortcut = ui.ctx().format_shortcut(shortcut);
+            ui.add(egui::Button::new(text).shortcut_text(shortcut))
+                .clicked()
+        };
+        if item(ui, "New", &NEW) {
+            self.request(Discard::New);
+        }
+        if item(ui, "Open\u{2026}", &OPEN) {
+            self.request(Discard::Open);
+        }
+        if item(ui, "Save", &SAVE) {
+            self.save(None);
+        }
+        if item(ui, "Save As\u{2026}", &SAVE_AS) {
+            self.show_save_dialog(None);
+        }
+        ui.separator();
+        if item(ui, "Quit", &QUIT) {
+            self.request(Discard::Quit);
+        }
+    }
+
+    fn file_dialog_ui(&mut self, ui: &Ui) {
+        self.file_dialog.update(ui.ctx());
+        if let Some(path) = self.file_dialog.take_picked() {
+            self.file_dialog_picked(path);
+        } else if matches!(self.file_dialog.state(), DialogState::Cancelled) {
+            self.dialog_purpose = None;
+        }
+    }
+
+    fn unsaved_prompt_ui(&mut self, ui: &Ui) {
+        let Some(action) = self.unsaved_prompt else {
+            return;
+        };
+        let before = match action {
+            Discard::New => "starting a new circuit",
+            Discard::Open => "opening another one",
+            Discard::Quit => "quitting",
+        };
+        let mut choice = None;
+        let modal = egui::Modal::new(egui::Id::unique("unsaved changes")).show(ui.ctx(), |ui| {
+            ui.set_max_width(360.0);
+            ui.heading("Save changes?");
+            ui.label(format!(
+                "\u{201c}{}\u{201d} has changes that aren't saved. Save them before {before}?",
+                self.file_name()
+            ));
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                if ui.button("Save").clicked() {
+                    choice = Some(UnsavedChoice::Save);
+                }
+                if ui.button("Don't save").clicked() {
+                    choice = Some(UnsavedChoice::DontSave);
+                }
+                if ui.button("Cancel").clicked() {
+                    choice = Some(UnsavedChoice::Cancel);
+                }
+            });
+        });
+        if choice.is_none() && modal.should_close() {
+            choice = Some(UnsavedChoice::Cancel);
+        }
+        if let Some(choice) = choice {
+            self.unsaved_choice(choice);
+        }
+    }
+
+    fn error_ui(&mut self, ui: &Ui) {
+        let Some(message) = &self.error else {
+            return;
+        };
+        let mut close = false;
+        let modal = egui::Modal::new(egui::Id::unique("file error")).show(ui.ctx(), |ui| {
+            ui.set_max_width(420.0);
+            ui.label(message);
+            ui.add_space(8.0);
+            close = ui.button("OK").clicked();
+        });
+        if close || modal.should_close() {
+            self.error = None;
+        }
     }
 
     /// Screen position of a canvas point, as of the last frame drawn.
@@ -87,6 +456,8 @@ impl LogicSimApp {
 
     fn toolbar(&mut self, ui: &mut Ui) {
         ui.horizontal(|ui| {
+            ui.menu_button("File", |ui| self.file_menu(ui));
+            ui.separator();
             let select = ui
                 .add(egui::Button::selectable(
                     self.tool == Tool::Select,
@@ -121,13 +492,6 @@ impl LogicSimApp {
             {
                 self.delete_selection();
             }
-            ui.menu_button("Canvas", |ui| {
-                if ui.button("Clear everything").clicked() {
-                    self.circuit.clear();
-                    self.selection = None;
-                    self.pan = Vec2::ZERO;
-                }
-            });
         });
     }
 
@@ -244,7 +608,9 @@ impl LogicSimApp {
         let pointer = response.hover_pos().map(|p| self.to_canvas(p));
         let hovered = pointer.and_then(|p| self.hit(p));
 
-        self.handle_keys(ui);
+        if !self.modal_open() {
+            self.handle_keys(ui);
+        }
         self.handle_pointer(ui, &response, hovered);
 
         // Wiring target: a pin of the opposite kind under the pointer.

@@ -7,7 +7,8 @@ use egui::Pos2;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct ComponentId(u64);
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum ComponentKind {
     Switch,
     Lamp,
@@ -133,6 +134,7 @@ pub struct Circuit {
     wires: Vec<Wire>,
     next_id: u64,
     stable: bool,
+    revision: u64,
 }
 
 impl Circuit {
@@ -164,6 +166,17 @@ impl Circuit {
         self.stable
     }
 
+    /// Goes up on every change that would be saved, so callers can tell
+    /// whether the circuit differs from the copy on disk.
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    fn changed(&mut self) {
+        self.revision += 1;
+        self.simulate();
+    }
+
     pub fn add(&mut self, kind: ComponentKind, pos: Pos2) -> ComponentId {
         let id = ComponentId(self.next_id);
         self.next_id += 1;
@@ -176,7 +189,7 @@ impl Circuit {
             switch_on: false,
             value: false,
         });
-        self.simulate();
+        self.changed();
         id
     }
 
@@ -195,8 +208,28 @@ impl Circuit {
     }
 
     pub fn move_to(&mut self, id: ComponentId, pos: Pos2) {
-        if let Some(c) = self.component_mut(id) {
+        if let Some(c) = self.component_mut(id)
+            && c.pos != pos
+        {
             c.pos = pos;
+            self.revision += 1;
+        }
+    }
+
+    pub fn set_label(&mut self, id: ComponentId, label: impl Into<String>) {
+        if let Some(c) = self.component_mut(id) {
+            c.label = label.into();
+            self.revision += 1;
+        }
+    }
+
+    pub fn set_switch(&mut self, id: ComponentId, on: bool) {
+        if let Some(c) = self.component_mut(id)
+            && c.kind == ComponentKind::Switch
+            && c.switch_on != on
+        {
+            c.switch_on = on;
+            self.changed();
         }
     }
 
@@ -204,11 +237,13 @@ impl Circuit {
         self.components.retain(|c| c.id != id);
         self.wires
             .retain(|w| w.from.component != id && w.to.component != id);
-        self.simulate();
+        self.changed();
     }
 
     pub fn clear(&mut self) {
+        let revision = self.revision + 1;
         *self = Self::new();
+        self.revision = revision;
     }
 
     fn pin_exists(&self, pin: Pin) -> bool {
@@ -236,13 +271,13 @@ impl Circuit {
         }
         self.wires.retain(|w| w.to != wire.to);
         self.wires.push(wire);
-        self.simulate();
+        self.changed();
         Ok(wire)
     }
 
     pub fn disconnect(&mut self, to: InputPin) {
         self.wires.retain(|w| w.to != to);
-        self.simulate();
+        self.changed();
     }
 
     pub fn wire_into(&self, to: InputPin) -> Option<Wire> {
@@ -250,11 +285,8 @@ impl Circuit {
     }
 
     pub fn toggle_switch(&mut self, id: ComponentId) {
-        if let Some(c) = self.component_mut(id)
-            && c.kind == ComponentKind::Switch
-        {
-            c.switch_on = !c.switch_on;
-            self.simulate();
+        if let Some(on) = self.component(id).map(|c| c.switch_on) {
+            self.set_switch(id, !on);
         }
     }
 
@@ -334,9 +366,7 @@ mod tests {
     }
 
     fn set(c: &mut Circuit, switch: ComponentId, on: bool) {
-        if c.component(switch).unwrap().switch_on != on {
-            c.toggle_switch(switch);
-        }
+        c.set_switch(switch, on);
     }
 
     /// Two switches into a gate into a lamp; returns (a, b, lamp).
@@ -493,6 +523,22 @@ mod tests {
         set(&mut c, r, false);
         assert!(!lit(&c, lamp), "reset, then hold");
         assert!(c.is_stable());
+    }
+
+    #[test]
+    fn revision_tracks_saved_changes_only() {
+        let mut c = Circuit::new();
+        let a = c.add(ComponentKind::Switch, Pos2::ZERO);
+        let r = c.revision();
+        c.move_to(a, Pos2::ZERO);
+        c.set_switch(a, false);
+        c.simulate();
+        assert_eq!(c.revision(), r, "no-op edits don't count");
+        c.toggle_switch(a);
+        assert!(c.revision() > r);
+        let r = c.revision();
+        c.clear();
+        assert!(c.revision() > r, "clearing is a change");
     }
 
     #[test]
