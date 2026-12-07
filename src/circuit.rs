@@ -57,6 +57,10 @@ impl ComponentKind {
         }
     }
 
+    pub fn is_gate(self) -> bool {
+        !matches!(self, Self::Switch | Self::Lamp)
+    }
+
     pub fn output_count(self) -> usize {
         match self {
             Self::Lamp => 0,
@@ -314,6 +318,20 @@ impl Circuit {
 
     pub fn output_value(&self, pin: OutputPin) -> bool {
         self.component(pin.component).is_some_and(|c| c.value)
+    }
+
+    /// Sets gate outputs to remembered values, such as those in a saved file,
+    /// and settles the circuit from there. A latch keeps the bit it was saved
+    /// with; a value its inputs contradict is simply recomputed.
+    pub fn restore_outputs(&mut self, outputs: impl IntoIterator<Item = (ComponentId, bool)>) {
+        for (id, value) in outputs {
+            if let Some(c) = self.component_mut(id)
+                && c.kind.is_gate()
+            {
+                c.value = value;
+            }
+        }
+        self.simulate();
     }
 
     /// Settles every value. Components are updated in place, one after another,

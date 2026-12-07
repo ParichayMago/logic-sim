@@ -162,25 +162,7 @@ fn dragging_empty_space_pans_the_view() {
 #[test]
 fn sr_latch_from_two_nor_gates() {
     let mut h = harness();
-    let s = place(&mut h, ComponentKind::Switch, pos2(100.0, 100.0));
-    let r = place(&mut h, ComponentKind::Switch, pos2(100.0, 280.0));
-    let nor_q = place(&mut h, ComponentKind::Nor, pos2(300.0, 120.0));
-    let nor_qn = place(&mut h, ComponentKind::Nor, pos2(300.0, 260.0));
-    let q = place(&mut h, ComponentKind::Lamp, pos2(480.0, 120.0));
-    let qn = place(&mut h, ComponentKind::Lamp, pos2(480.0, 260.0));
-
-    // Q = NOR(R, not Q), not Q = NOR(S, Q), with the outputs fed back crosswise.
-    let wires = [
-        (output_pin(&h, r), input_pin(&h, nor_q, 0)),
-        (output_pin(&h, nor_qn), input_pin(&h, nor_q, 1)),
-        (output_pin(&h, s), input_pin(&h, nor_qn, 0)),
-        (output_pin(&h, nor_q), input_pin(&h, nor_qn, 1)),
-        (output_pin(&h, nor_q), input_pin(&h, q, 0)),
-        (output_pin(&h, nor_qn), input_pin(&h, qn, 0)),
-    ];
-    for (from, to) in wires {
-        drag(&mut h, from, to);
-    }
+    let NorLatch { s, r, q, qn } = build_nor_latch(&mut h);
     assert_eq!(h.state().circuit.wires().len(), 6);
 
     let flip = |h: &mut H, switch| {

@@ -237,3 +237,40 @@ fn ctrl_s_while_renaming_saves_the_new_name() {
     assert_eq!(saved.circuit.components()[0].label, "S");
     assert!(!h.state().has_unsaved_changes());
 }
+
+#[test]
+fn a_latch_reopens_with_the_bit_it_was_saved_with() {
+    let dir = tempfile::tempdir().unwrap();
+    // Q off after a reset, and Q on after a set, both with S = R = 0.
+    for (name, last_pulse, want) in [("reset", "r", (false, true)), ("set", "s", (true, false))] {
+        let mut h = harness();
+        let latch = build_nor_latch(&mut h);
+        let order = if last_pulse == "r" {
+            [latch.s, latch.r]
+        } else {
+            [latch.r, latch.s]
+        };
+        for switch in order {
+            for _ in 0..2 {
+                let at = body_center(&h, switch);
+                click_at(&mut h, at);
+            }
+        }
+        let shown = (lit(&h, latch.q), lit(&h, latch.qn));
+        assert_eq!(shown, want, "{name}: before saving");
+
+        let path = dir.path().join(format!("{name}.json"));
+        assert!(h.state_mut().save_as(path.clone()));
+        let reopened = harness_for(LogicSimApp::open_file(&path));
+        let switches_off = reopened
+            .state()
+            .circuit
+            .components()
+            .iter()
+            .filter(|c| c.kind == ComponentKind::Switch)
+            .all(|c| !c.switch_on);
+        assert!(switches_off);
+        let shown = (lit(&reopened, latch.q), lit(&reopened, latch.qn));
+        assert_eq!(shown, want, "{name}: after reopening");
+    }
+}

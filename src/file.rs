@@ -6,14 +6,25 @@
 //!   "version": 1,
 //!   "components": [
 //!     { "id": 0, "kind": "switch", "x": 60.0, "y": 80.0, "label": "A", "on": true },
-//!     { "id": 1, "kind": "lamp", "x": 200.0, "y": 80.0, "label": "Y1" }
+//!     { "id": 1, "kind": "not", "x": 140.0, "y": 80.0 },
+//!     { "id": 2, "kind": "not", "x": 220.0, "y": 80.0, "output": true },
+//!     { "id": 3, "kind": "lamp", "x": 300.0, "y": 80.0, "label": "Y1" }
 //!   ],
-//!   "wires": [ { "from": 0, "to": 1, "input": 0 } ]
+//!   "wires": [
+//!     { "from": 0, "to": 1, "input": 0 },
+//!     { "from": 1, "to": 2, "input": 0 },
+//!     { "from": 2, "to": 3, "input": 0 }
+//!   ]
 //! }
 //! ```
 //!
 //! Positions are the top-left corner of a part on the canvas. Wire `from` and
 //! `to` are component ids in the file; `input` is which input of `to`.
+//!
+//! `output` is a gate's output when it was saved. For most gates it follows
+//! from the inputs, but in a feedback loop such as a latch it is the stored
+//! bit, so loading starts from it rather than working it out afresh. Missing
+//! `label`, `on` and `output` fields mean no label, off and 0.
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
@@ -45,6 +56,8 @@ struct ComponentRecord {
     label: Option<String>,
     #[serde(default, skip_serializing_if = "is_false")]
     on: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    output: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -104,6 +117,7 @@ pub fn to_json(circuit: &Circuit) -> String {
                 y: c.pos.y,
                 label: (!c.label.is_empty()).then(|| c.label.clone()),
                 on: c.switch_on,
+                output: c.kind.is_gate() && c.value(),
             })
             .collect(),
         wires: circuit
@@ -140,6 +154,7 @@ pub fn from_json(json: &str) -> Result<Circuit, LoadError> {
 
     let mut circuit = Circuit::new();
     let mut ids = HashMap::new();
+    let mut outputs = Vec::new();
     for record in &file.components {
         if !(record.x.is_finite() && record.y.is_finite()) {
             return Err(LoadError::Invalid(format!(
@@ -152,6 +167,7 @@ pub fn from_json(json: &str) -> Result<Circuit, LoadError> {
             circuit.set_label(id, label.clone());
         }
         circuit.set_switch(id, record.on);
+        outputs.push((id, record.output));
         if ids.insert(record.id, id).is_some() {
             return Err(LoadError::Invalid(format!(
                 "two parts have id {}",
@@ -190,6 +206,7 @@ pub fn from_json(json: &str) -> Result<Circuit, LoadError> {
                 ))
             })?;
     }
+    circuit.restore_outputs(outputs);
     Ok(circuit)
 }
 
@@ -297,6 +314,81 @@ mod tests {
             .map(|c| c.kind)
             .collect();
         assert_eq!(kinds, ComponentKind::ALL);
+    }
+
+    /// A NOR latch with S = R = 0; returns it with the ids of S, R, Q and Q'.
+    fn nor_latch() -> (Circuit, [ComponentId; 4]) {
+        let mut c = Circuit::new();
+        let s = c.add(ComponentKind::Switch, pos2(60.0, 60.0));
+        let r = c.add(ComponentKind::Switch, pos2(60.0, 200.0));
+        let q = c.add(ComponentKind::Nor, pos2(200.0, 60.0));
+        let qn = c.add(ComponentKind::Nor, pos2(200.0, 200.0));
+        let out = |component| {
+            Pin::Output(OutputPin {
+                component,
+                index: 0,
+            })
+        };
+        let inp = |component, index| Pin::Input(InputPin { component, index });
+        c.connect(out(r), inp(q, 0)).unwrap();
+        c.connect(out(qn), inp(q, 1)).unwrap();
+        c.connect(out(s), inp(qn, 0)).unwrap();
+        c.connect(out(q), inp(qn, 1)).unwrap();
+        (c, [s, r, q, qn])
+    }
+
+    fn q_and_qn(c: &Circuit) -> (bool, bool) {
+        let gates: Vec<bool> = c
+            .components()
+            .iter()
+            .filter(|x| x.kind == ComponentKind::Nor)
+            .map(|x| x.value())
+            .collect();
+        (gates[0], gates[1])
+    }
+
+    #[test]
+    fn a_latch_reopens_in_the_state_it_was_saved_in() {
+        for (pulse, want) in [(0, (false, true)), (1, (true, false))] {
+            let (mut c, [s, r, ..]) = nor_latch();
+            // Pulse reset, then set (or the other way round), ending with S = R = 0.
+            let order = if pulse == 0 { [s, r] } else { [r, s] };
+            for switch in order {
+                c.set_switch(switch, true);
+                c.set_switch(switch, false);
+            }
+            assert_eq!(q_and_qn(&c), want, "before saving");
+            let loaded = from_json(&to_json(&c)).unwrap();
+            assert_eq!(q_and_qn(&loaded), want, "after reopening");
+            assert!(loaded.is_stable());
+        }
+    }
+
+    #[test]
+    fn saved_outputs_that_contradict_the_inputs_are_recomputed() {
+        let (c, _) = nor_latch();
+        let mut value: serde_json::Value = serde_json::from_str(&to_json(&c)).unwrap();
+        // Claim both NOR outputs are high, which no input can produce.
+        for part in value["components"].as_array_mut().unwrap() {
+            if part["kind"] == "nor" {
+                part["output"] = true.into();
+            }
+        }
+        let loaded = from_json(&value.to_string()).unwrap();
+        let (q, qn) = q_and_qn(&loaded);
+        assert!(q != qn, "settled to a real latch state, got Q={q} Q'={qn}");
+    }
+
+    #[test]
+    fn files_without_saved_outputs_still_open() {
+        let (c, _) = nor_latch();
+        let mut value: serde_json::Value = serde_json::from_str(&to_json(&c)).unwrap();
+        for part in value["components"].as_array_mut().unwrap() {
+            part.as_object_mut().unwrap().remove("output");
+        }
+        let loaded = from_json(&value.to_string()).unwrap();
+        let (q, qn) = q_and_qn(&loaded);
+        assert!(q != qn);
     }
 
     #[test]

@@ -139,3 +139,35 @@ pub fn double_click_at(h: &mut H, p: Pos2) {
     }
     h.run();
 }
+
+/// Switches S and R, and lamps showing Q and Q'.
+pub struct NorLatch {
+    pub s: ComponentId,
+    pub r: ComponentId,
+    pub q: ComponentId,
+    pub qn: ComponentId,
+}
+
+/// Builds an SR latch from two NOR gates through the UI.
+pub fn build_nor_latch(h: &mut H) -> NorLatch {
+    let s = place(h, ComponentKind::Switch, pos2(100.0, 100.0));
+    let r = place(h, ComponentKind::Switch, pos2(100.0, 280.0));
+    let nor_q = place(h, ComponentKind::Nor, pos2(300.0, 120.0));
+    let nor_qn = place(h, ComponentKind::Nor, pos2(300.0, 260.0));
+    let q = place(h, ComponentKind::Lamp, pos2(480.0, 120.0));
+    let qn = place(h, ComponentKind::Lamp, pos2(480.0, 260.0));
+
+    // Q = NOR(R, Q'), Q' = NOR(S, Q), with the outputs fed back crosswise.
+    let wires = [
+        (output_pin(h, r), input_pin(h, nor_q, 0)),
+        (output_pin(h, nor_qn), input_pin(h, nor_q, 1)),
+        (output_pin(h, s), input_pin(h, nor_qn, 0)),
+        (output_pin(h, nor_q), input_pin(h, nor_qn, 1)),
+        (output_pin(h, nor_q), input_pin(h, q, 0)),
+        (output_pin(h, nor_qn), input_pin(h, qn, 0)),
+    ];
+    for (from, to) in wires {
+        drag(h, from, to);
+    }
+    NorLatch { s, r, q, qn }
+}

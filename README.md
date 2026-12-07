@@ -36,7 +36,8 @@ feeding itself) shows a warning in the status bar.
 ## File format
 
 Circuits are saved as readable JSON: each part's kind, position, label and switch state,
-and the wires between them. See the comment at the top of [`src/file.rs`](src/file.rs).
+each gate's output, and the wires between them. Saving the outputs means a latch reopens
+holding the bit it had. See the comment at the top of [`src/file.rs`](src/file.rs).
 
 ## Tests
 
