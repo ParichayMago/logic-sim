@@ -323,3 +323,61 @@ fn double_click_right_after_another_click_still_renames() {
     double_click_at(&mut h, at);
     assert_eq!(h.state().renaming(), Some(y));
 }
+
+const TAKEN_A: &str = "Another part is already called \u{201c}A\u{201d}.";
+
+#[test]
+fn a_name_already_in_use_is_refused() {
+    let mut h = harness();
+    let a = place(&mut h, ComponentKind::Switch, pos2(100.0, 100.0));
+    let b = place(&mut h, ComponentKind::Switch, pos2(100.0, 220.0));
+    let at = label_center(&h, b);
+    double_click_at(&mut h, at);
+    assert!(
+        h.query_by_label(TAKEN_A).is_none(),
+        "no warning for the current name"
+    );
+
+    name_box(&h).type_text("A");
+    h.run();
+    h.get_by_label(TAKEN_A);
+    h.key_press(Key::Enter);
+    h.run();
+    assert_eq!(h.state().renaming(), Some(b), "the box stays open");
+    assert!(name_box(&h).is_focused());
+    assert_eq!(label(&h, b), "B");
+
+    // Clicking away doesn't sneak it through either.
+    let empty = h.state().to_screen(pos2(400.0, 400.0));
+    click_at(&mut h, empty);
+    assert_eq!(h.state().renaming(), Some(b));
+    assert_eq!(label(&h, b), "B");
+
+    name_box(&h).set_text_value_accesskit("R");
+    h.run();
+    assert!(h.query_by_label(TAKEN_A).is_none());
+    h.key_press(Key::Enter);
+    h.run();
+    assert_eq!(h.state().renaming(), None);
+    assert_eq!(
+        (label(&h, a), label(&h, b)),
+        ("A".to_owned(), "R".to_owned())
+    );
+}
+
+#[test]
+fn escape_gets_out_of_a_refused_name() {
+    let mut h = harness();
+    place(&mut h, ComponentKind::Switch, pos2(100.0, 100.0));
+    let y = place(&mut h, ComponentKind::Lamp, pos2(300.0, 100.0));
+    let at = label_center(&h, y);
+    double_click_at(&mut h, at);
+    name_box(&h).type_text("A");
+    h.run();
+    h.get_by_label(TAKEN_A);
+    h.key_press(Key::Escape);
+    h.run();
+    assert_eq!(h.state().renaming(), None);
+    assert!(h.query_by_label(TAKEN_A).is_none());
+    assert_eq!(label(&h, y), "Y1");
+}

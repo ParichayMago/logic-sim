@@ -274,3 +274,27 @@ fn a_latch_reopens_with_the_bit_it_was_saved_with() {
         assert_eq!(shown, want, "{name}: after reopening");
     }
 }
+
+#[test]
+fn saving_with_a_refused_name_in_the_box_keeps_the_old_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("lab.json");
+    let mut h = harness_for(LogicSimApp::open_file(&path));
+    place(&mut h, ComponentKind::Switch, egui::pos2(100.0, 100.0));
+    let b = place(&mut h, ComponentKind::Switch, egui::pos2(100.0, 220.0));
+    let at = label_center(&h, b);
+    double_click_at(&mut h, at);
+    h.get(By::new().role(Role::TextInput).label("Name"))
+        .type_text("A");
+    h.run();
+
+    h.key_press_modifiers(Modifiers::COMMAND, Key::S);
+    h.run();
+    let labels: Vec<_> = LogicSimApp::open_file(&path)
+        .circuit
+        .components()
+        .iter()
+        .map(|c| c.label.clone())
+        .collect();
+    assert_eq!(labels, ["A", "B"]);
+}

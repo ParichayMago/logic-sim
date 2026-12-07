@@ -29,6 +29,8 @@ If the file you name doesn't exist yet, you get an empty canvas and Save writes 
 
 - **Rename a switch or lamp:** double-click its name, right-click it and pick Rename, or
   select it and press F2. Enter or clicking elsewhere keeps the new name; Esc cancels.
+  Every switch and lamp needs its own name (capitals count), so a name already in use is
+  refused and the box stays open until you choose another.
 
 New switches are named A, B, C, … and lamps Y1, Y2, … in the order you place them.
 

@@ -139,6 +139,13 @@ impl Component {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RenameError {
+    Blank,
+    /// Another part already has this name.
+    Taken,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConnectError {
     BothInputs,
     BothOutputs,
@@ -256,6 +263,36 @@ impl Circuit {
         {
             c.label = label;
             self.bump_revision();
+        }
+    }
+
+    /// Why `name` (trimmed) can't be the new name of `id`, if it can't.
+    /// Keeping a part's current name is always allowed.
+    pub fn rename_problem(&self, id: ComponentId, name: &str) -> Option<RenameError> {
+        let name = name.trim();
+        if self.component(id).is_some_and(|c| c.label == name) {
+            None
+        } else if name.is_empty() {
+            Some(RenameError::Blank)
+        } else if self
+            .components
+            .iter()
+            .any(|c| c.id != id && c.label == name)
+        {
+            Some(RenameError::Taken)
+        } else {
+            None
+        }
+    }
+
+    /// Renames a part, refusing a blank name or one another part has.
+    pub fn rename(&mut self, id: ComponentId, name: &str) -> Result<(), RenameError> {
+        match self.rename_problem(id, name) {
+            Some(problem) => Err(problem),
+            None => {
+                self.set_label(id, name.trim());
+                Ok(())
+            }
         }
     }
 
@@ -645,6 +682,30 @@ mod tests {
         assert_ne!(restored.revision(), later_revision);
         assert_ne!(again, later);
         assert_ne!(again, first);
+    }
+
+    #[test]
+    fn names_must_be_unique_and_not_blank() {
+        let mut c = Circuit::new();
+        let a = c.add(ComponentKind::Switch, Pos2::ZERO);
+        let b = c.add(ComponentKind::Switch, Pos2::ZERO);
+        let y = c.add(ComponentKind::Lamp, Pos2::ZERO);
+        assert_eq!(c.rename(b, "A"), Err(RenameError::Taken));
+        assert_eq!(
+            c.rename(y, " A "),
+            Err(RenameError::Taken),
+            "lamps share the names"
+        );
+        assert_eq!(c.rename(b, "  "), Err(RenameError::Blank));
+        assert_eq!(c.component(b).unwrap().label, "B");
+
+        let r = c.revision();
+        assert_eq!(c.rename(a, "A"), Ok(()), "keeping a name is fine");
+        assert_eq!(c.revision(), r);
+        assert_eq!(c.rename(a, " S "), Ok(()));
+        assert_eq!(c.component(a).unwrap().label, "S");
+        assert_eq!(c.rename(b, "A"), Ok(()), "A is free again");
+        assert_eq!(c.rename(b, "a"), Ok(()), "names are case-sensitive");
     }
 
     #[test]

@@ -6,7 +6,7 @@ use egui::{
 };
 use egui_file_dialog::{DialogState, FileDialog};
 
-use crate::circuit::{Circuit, ComponentId, ComponentKind, InputPin, Pin};
+use crate::circuit::{Circuit, ComponentId, ComponentKind, InputPin, Pin, RenameError};
 use crate::draw;
 use crate::file;
 use crate::history::History;
@@ -938,15 +938,14 @@ impl LogicSimApp {
         self.rename.as_ref().map(|r| r.id)
     }
 
-    /// Closes the rename box, applying the new name if `keep` is set. A
-    /// blank name leaves the old one in place.
+    /// Closes the rename box, applying the new name if `keep` is set and the
+    /// name is allowed. A blank or taken name leaves the old one in place.
     fn finish_rename(&mut self, keep: bool) {
         let Some(rename) = self.rename.take() else {
             return;
         };
-        let name = rename.text.trim();
-        if keep && !name.is_empty() {
-            self.circuit.set_label(rename.id, name);
+        if keep {
+            let _ = self.circuit.rename(rename.id, &rename.text);
         }
     }
 
@@ -992,9 +991,38 @@ impl LogicSimApp {
                     &rename.text,
                 )));
             state.store(ui.ctx(), id);
-        } else if output.response.lost_focus() {
-            let cancelled = ui.input(|i| i.key_pressed(Key::Escape));
-            self.finish_rename(!cancelled);
+            return;
+        }
+
+        let taken =
+            self.circuit.rename_problem(rename.id, &rename.text) == Some(RenameError::Taken);
+        if taken {
+            let message = format!(
+                "Another part is already called \u{201c}{}\u{201d}.",
+                rename.text.trim()
+            );
+            // Above the box, so it doesn't hide the part being renamed.
+            egui::Area::new(id.with("taken"))
+                .order(egui::Order::Tooltip)
+                .fixed_pos(Pos2::new(rect.center().x, rect.top() - 4.0))
+                .pivot(egui::Align2::CENTER_BOTTOM)
+                .interactable(false)
+                .show(ui.ctx(), |ui| {
+                    egui::Frame::popup(ui.style()).show(ui, |ui| {
+                        ui.colored_label(ui.visuals().error_fg_color, message);
+                    });
+                });
+        }
+
+        if output.response.lost_focus() {
+            if ui.input(|i| i.key_pressed(Key::Escape)) {
+                self.finish_rename(false);
+            } else if taken {
+                // Refuse the name: keep the box open until it's fixed or cancelled.
+                output.response.request_focus();
+            } else {
+                self.finish_rename(true);
+            }
         }
     }
 
