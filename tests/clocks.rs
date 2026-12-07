@@ -275,3 +275,57 @@ fn a_wire_from_q_bar_back_to_d_is_drawn_around_the_part_and_can_be_selected() {
         }))
     );
 }
+
+#[test]
+fn jk_flip_flop_is_wired_and_clocked_through_the_ui() {
+    let mut h = harness();
+    let clk = place(&mut h, ComponentKind::Clock, pos2(100.0, 100.0));
+    let j = place(&mut h, ComponentKind::Switch, pos2(100.0, 220.0));
+    let k = place(&mut h, ComponentKind::Switch, pos2(100.0, 320.0));
+    let ff = place(&mut h, ComponentKind::Jk, pos2(300.0, 200.0));
+    let q = place(&mut h, ComponentKind::Lamp, pos2(480.0, 180.0));
+    let qn = place(&mut h, ComponentKind::Lamp, pos2(480.0, 280.0));
+
+    let wires = [
+        (
+            output_pin(&h, j),
+            pin_at(&h, ff, Pin::Input(ComponentKind::JK_J)),
+        ),
+        (
+            output_pin(&h, k),
+            pin_at(&h, ff, Pin::Input(ComponentKind::JK_K)),
+        ),
+        (
+            output_pin(&h, clk),
+            pin_at(&h, ff, Pin::Input(ComponentKind::JK_CLK)),
+        ),
+        (
+            pin_at(&h, ff, Pin::Output(ComponentKind::JK_Q)),
+            input_pin(&h, q, 0),
+        ),
+        (
+            pin_at(&h, ff, Pin::Output(ComponentKind::JK_QN)),
+            input_pin(&h, qn, 0),
+        ),
+    ];
+    for (from, to) in wires {
+        drag(&mut h, from, to);
+    }
+    assert_eq!(h.state().circuit.wires().len(), 5);
+    assert!(!lit(&h, q) && lit(&h, qn));
+
+    let step = clock_body(&h, clk);
+    let at = body_center(&h, j);
+    click_at(&mut h, at);
+    click_at(&mut h, step);
+    assert!(
+        lit(&h, q) && !lit(&h, qn),
+        "J = 1 sets Q on the rising edge"
+    );
+
+    let at = body_center(&h, k);
+    click_at(&mut h, at);
+    click_at(&mut h, step);
+    click_at(&mut h, step);
+    assert!(!lit(&h, q), "J = K = 1 toggles Q on the next rising edge");
+}

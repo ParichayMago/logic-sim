@@ -133,21 +133,28 @@ pub fn body(painter: &Painter, b: &Body<'_>) {
             );
         }
         ComponentKind::Clock => clock_body(painter, b, stroke),
-        ComponentKind::Dff => {
+        ComponentKind::Dff | ComponentKind::Jk => {
             painter.rect_filled(r, 2.0, BODY);
             painter.rect_stroke(r, 2.0, stroke, StrokeKind::Inside);
             let font = FontId::monospace(12.0);
             let text = |at: Pos2, align, s: &str| {
                 painter.text(at, align, s, font.clone(), OUTLINE);
             };
-            if let [d, clk, reset] = *b.input_pins {
-                text(pos2(x0 + 4.0, d.0.y), Align2::LEFT_CENTER, "D");
-                let tip = pos2(x0 + 8.0, clk.0.y);
-                painter.add(Shape::line(
-                    vec![pos2(x0, clk.0.y - 5.0), tip, pos2(x0, clk.0.y + 5.0)],
-                    stroke,
-                ));
-                text(pos2(x0 + 4.0, reset.0.y), Align2::LEFT_CENTER, "R");
+            // An empty name marks the clock input, drawn as a triangle.
+            let names: &[&str] = match b.kind {
+                ComponentKind::Jk => &["J", "", "K", "R"],
+                _ => &["D", "", "R"],
+            };
+            for (&(at, _), name) in b.input_pins.iter().zip(names) {
+                if name.is_empty() {
+                    let tip = pos2(x0 + 8.0, at.y);
+                    painter.add(Shape::line(
+                        vec![pos2(x0, at.y - 5.0), tip, pos2(x0, at.y + 5.0)],
+                        stroke,
+                    ));
+                } else {
+                    text(pos2(x0 + 4.0, at.y), Align2::LEFT_CENTER, name);
+                }
             }
             if let [q, qn] = *b.output_pins {
                 text(pos2(x1 - 4.0, q.0.y), Align2::RIGHT_CENTER, "Q");

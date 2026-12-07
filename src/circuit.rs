@@ -23,11 +23,16 @@ pub enum ComponentKind {
     /// D flip-flop with an asynchronous reset. Inputs are D, the clock and
     /// reset (high clears Q); outputs are Q and Q'.
     Dff,
+    /// JK flip-flop with an asynchronous reset. Inputs are J, the clock, K
+    /// and reset (high clears Q); outputs are Q and Q'. On a rising clock edge
+    /// J = K = 0 holds Q, J = 1 alone sets it, K = 1 alone clears it, and both
+    /// together toggle it.
+    Jk,
 }
 
 impl ComponentKind {
     /// In toolbar order.
-    pub const ALL: [Self; 11] = [
+    pub const ALL: [Self; 12] = [
         Self::Switch,
         Self::Clock,
         Self::Lamp,
@@ -39,6 +44,7 @@ impl ComponentKind {
         Self::Xnor,
         Self::Not,
         Self::Dff,
+        Self::Jk,
     ];
 
     pub fn name(self) -> &'static str {
@@ -54,6 +60,7 @@ impl ComponentKind {
             Self::Xnor => "XNOR",
             Self::Clock => "Clock",
             Self::Dff => "D flip-flop",
+            Self::Jk => "JK flip-flop",
         }
     }
 
@@ -63,6 +70,7 @@ impl ComponentKind {
             Self::Lamp | Self::Not => 1,
             Self::And | Self::Or | Self::Xor | Self::Nand | Self::Nor | Self::Xnor => 2,
             Self::Dff => 3,
+            Self::Jk => 4,
         }
     }
 
@@ -83,11 +91,36 @@ impl ComponentKind {
     pub const DFF_RESET: usize = 2;
     pub const DFF_Q: usize = 0;
     pub const DFF_QN: usize = 1;
+    pub const JK_J: usize = 0;
+    pub const JK_CLK: usize = 1;
+    pub const JK_K: usize = 2;
+    pub const JK_RESET: usize = 3;
+    pub const JK_Q: usize = 0;
+    pub const JK_QN: usize = 1;
+
+    /// Parts that hold a bit and change it on a clock edge.
+    pub fn is_flip_flop(self) -> bool {
+        matches!(self, Self::Dff | Self::Jk)
+    }
+
+    fn clock_input(self) -> usize {
+        match self {
+            Self::Jk => Self::JK_CLK,
+            _ => Self::DFF_CLK,
+        }
+    }
+
+    fn reset_input(self) -> usize {
+        match self {
+            Self::Jk => Self::JK_RESET,
+            _ => Self::DFF_RESET,
+        }
+    }
 
     pub fn output_count(self) -> usize {
         match self {
             Self::Lamp => 0,
-            Self::Dff => 2,
+            Self::Dff | Self::Jk => 2,
             _ => 1,
         }
     }
@@ -97,7 +130,7 @@ impl ComponentKind {
     fn evaluate(self, inputs: &[bool], switch_on: bool) -> bool {
         match self {
             Self::Switch | Self::Clock => switch_on,
-            Self::Dff => unreachable!("flip-flops are updated by clock edges"),
+            Self::Dff | Self::Jk => unreachable!("flip-flops are updated by clock edges"),
             Self::Lamp => inputs[0],
             Self::And => inputs[0] && inputs[1],
             Self::Or => inputs[0] || inputs[1],
@@ -169,7 +202,7 @@ impl Component {
 
     /// The level on one of the part's output pins.
     pub fn output(&self, index: usize) -> bool {
-        self.value ^ (self.kind == ComponentKind::Dff && index == ComponentKind::DFF_QN)
+        self.value ^ (self.kind.is_flip_flop() && index == ComponentKind::DFF_QN)
     }
 }
 
@@ -523,13 +556,25 @@ impl Circuit {
             let mut triggered = Vec::new();
             for i in 0..self.components.len() {
                 let c = &self.components[i];
-                if c.kind != ComponentKind::Dff {
+                if !c.kind.is_flip_flop() {
                     continue;
                 }
-                let clock = input(&self.components, c, ComponentKind::DFF_CLK);
-                let reset = input(&self.components, c, ComponentKind::DFF_RESET);
+                let clock = input(&self.components, c, c.kind.clock_input());
+                let reset = input(&self.components, c, c.kind.reset_input());
                 if edges && clock && !c.clock_seen && !reset {
-                    triggered.push((i, input(&self.components, c, ComponentKind::DFF_D)));
+                    let level = |index| input(&self.components, c, index);
+                    let next = match c.kind {
+                        ComponentKind::Jk => {
+                            match (level(ComponentKind::JK_J), level(ComponentKind::JK_K)) {
+                                (false, false) => c.value,
+                                (true, false) => true,
+                                (false, true) => false,
+                                (true, true) => !c.value,
+                            }
+                        }
+                        _ => level(ComponentKind::DFF_D),
+                    };
+                    triggered.push((i, next));
                 }
                 self.components[i].clock_seen = clock;
             }
@@ -537,8 +582,8 @@ impl Circuit {
                 self.stable = true;
                 return;
             }
-            for (i, d) in triggered {
-                self.components[i].value = d;
+            for (i, next) in triggered {
+                self.components[i].value = next;
             }
         }
     }
@@ -551,8 +596,8 @@ impl Circuit {
             let mut changed = false;
             for i in 0..self.components.len() {
                 let c = &self.components[i];
-                if c.kind == ComponentKind::Dff {
-                    if c.value && input(&self.components, c, ComponentKind::DFF_RESET) {
+                if c.kind.is_flip_flop() {
+                    if c.value && input(&self.components, c, c.kind.reset_input()) {
                         self.components[i].value = false;
                         changed = true;
                     }
@@ -1195,5 +1240,143 @@ mod tests {
         }
         assert_eq!(count(&c), 3, "counting resumes from zero");
         assert!(c.is_stable());
+    }
+
+    /// Switches J and K and a clock into a JK flip-flop, with a lamp on Q.
+    fn jk_lab() -> (Circuit, [ComponentId; 5]) {
+        let mut c = Circuit::new();
+        let clk = c.add(ComponentKind::Clock, Pos2::ZERO);
+        let j = c.add(ComponentKind::Switch, Pos2::ZERO);
+        let k = c.add(ComponentKind::Switch, Pos2::ZERO);
+        let ff = c.add(ComponentKind::Jk, Pos2::ZERO);
+        let lamp = c.add(ComponentKind::Lamp, Pos2::ZERO);
+        c.connect(output(j), input(ff, ComponentKind::JK_J))
+            .unwrap();
+        c.connect(output(k), input(ff, ComponentKind::JK_K))
+            .unwrap();
+        c.connect(output(clk), input(ff, ComponentKind::JK_CLK))
+            .unwrap();
+        c.connect(q(ComponentKind::JK_Q, ff), input(lamp, 0))
+            .unwrap();
+        (c, [clk, j, k, ff, lamp])
+    }
+
+    #[test]
+    fn jk_flip_flop_follows_its_characteristic_table() {
+        // (J, K, Q before) -> Q after a rising edge
+        let table = [
+            (false, false, false, false),
+            (false, false, true, true),
+            (true, false, false, true),
+            (true, false, true, true),
+            (false, true, false, false),
+            (false, true, true, false),
+            (true, true, false, true),
+            (true, true, true, false),
+        ];
+        for (j_in, k_in, before, after) in table {
+            let (mut c, [clk, j, k, ff, _]) = jk_lab();
+            // Get Q to `before` through the inputs themselves.
+            if before {
+                set(&mut c, j, true);
+                c.step_clock(clk);
+                c.step_clock(clk);
+                set(&mut c, j, false);
+            }
+            assert_eq!(c.component(ff).unwrap().value(), before);
+            set(&mut c, j, j_in);
+            set(&mut c, k, k_in);
+            assert_eq!(
+                c.component(ff).unwrap().value(),
+                before,
+                "J and K alone don't change Q"
+            );
+            c.step_clock(clk);
+            assert_eq!(
+                c.component(ff).unwrap().value(),
+                after,
+                "J={j_in} K={k_in} Q={before}"
+            );
+            c.step_clock(clk);
+            assert_eq!(
+                c.component(ff).unwrap().value(),
+                after,
+                "the falling edge does nothing"
+            );
+        }
+    }
+
+    #[test]
+    fn jk_q_bar_and_reset_work_like_the_d_flip_flops() {
+        let (mut c, [clk, j, k, ff, lamp]) = jk_lab();
+        let qn = c.add(ComponentKind::Lamp, Pos2::ZERO);
+        let reset = c.add(ComponentKind::Switch, Pos2::ZERO);
+        c.connect(q(ComponentKind::JK_QN, ff), input(qn, 0))
+            .unwrap();
+        c.connect(output(reset), input(ff, ComponentKind::JK_RESET))
+            .unwrap();
+        set(&mut c, j, true);
+        set(&mut c, k, true);
+        c.step_clock(clk);
+        assert!(lit(&c, lamp) && !lit(&c, qn));
+
+        set(&mut c, reset, true);
+        assert!(!lit(&c, lamp) && lit(&c, qn), "cleared with no clock edge");
+        c.step_clock(clk);
+        c.step_clock(clk);
+        assert!(!lit(&c, lamp), "edges are ignored while reset is high");
+        set(&mut c, reset, false);
+        assert!(!lit(&c, lamp), "letting go of reset is not an edge");
+        c.step_clock(clk);
+        c.step_clock(clk);
+        assert!(lit(&c, lamp), "toggles again afterwards");
+    }
+
+    #[test]
+    fn synchronous_counter_from_jk_flip_flops_counts_in_binary() {
+        // J = K = 1 for bit 0, Q0 for bit 1, Q0 AND Q1 for bit 2; one shared
+        // clock, so every stage must see the old outputs of the others.
+        for reversed in [false, true] {
+            let mut c = Circuit::new();
+            let clk = c.add(ComponentKind::Clock, Pos2::ZERO);
+            let clear = c.add(ComponentKind::Switch, Pos2::ZERO);
+            let high = c.add(ComponentKind::Not, Pos2::ZERO);
+            let mut stages: Vec<ComponentId> = (0..3)
+                .map(|_| c.add(ComponentKind::Jk, Pos2::ZERO))
+                .collect();
+            if reversed {
+                stages.reverse();
+            }
+            let and = c.add(ComponentKind::And, Pos2::ZERO);
+            let enables = [output(high), q(0, stages[0]), output(and)];
+            c.connect(q(0, stages[0]), input(and, 0)).unwrap();
+            c.connect(q(0, stages[1]), input(and, 1)).unwrap();
+            for (&ff, enable) in stages.iter().zip(enables) {
+                c.connect(enable, input(ff, ComponentKind::JK_J)).unwrap();
+                c.connect(enable, input(ff, ComponentKind::JK_K)).unwrap();
+                c.connect(output(clk), input(ff, ComponentKind::JK_CLK))
+                    .unwrap();
+                c.connect(output(clear), input(ff, ComponentKind::JK_RESET))
+                    .unwrap();
+            }
+            let count = |c: &Circuit| {
+                stages
+                    .iter()
+                    .enumerate()
+                    .map(|(bit, &ff)| usize::from(c.component(ff).unwrap().value()) << bit)
+                    .sum::<usize>()
+            };
+            let mut seen = vec![count(&c)];
+            for _ in 0..9 {
+                c.step_clock(clk);
+                c.step_clock(clk);
+                seen.push(count(&c));
+            }
+            assert_eq!(seen, [0, 1, 2, 3, 4, 5, 6, 7, 0, 1], "reversed: {reversed}");
+
+            set(&mut c, clear, true);
+            assert_eq!(count(&c), 0);
+            assert!(c.is_stable());
+        }
     }
 }

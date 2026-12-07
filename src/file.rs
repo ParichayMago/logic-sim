@@ -25,7 +25,8 @@
 //! Positions are the top-left corner of a part on the canvas. Wire `from` and
 //! `to` are component ids in the file; `input` is which input of `to`. A wire
 //! leaves output 0 of `from` unless it has an `output` number: a `dff` has Q
-//! as output 0 and Q' as output 1, and its inputs are D, clock and reset.
+//! as output 0 and Q' as output 1, and its inputs are D, clock and reset. A `jk` has
+//! the same outputs and inputs J, clock, K and reset.
 //!
 //! `output` is a gate's output when it was saved. For most gates it follows
 //! from the inputs, but in a feedback loop such as a latch it is the stored
@@ -317,6 +318,7 @@ mod tests {
         let json = to_json(&c);
         for name in [
             "switch", "clock", "lamp", "and", "nand", "or", "nor", "xor", "xnor", "not", "dff",
+            "jk",
         ] {
             assert!(json.contains(&format!("\"kind\": \"{name}\"")), "{name}");
         }

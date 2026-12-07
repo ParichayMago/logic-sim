@@ -17,6 +17,7 @@ pub fn body_size(kind: ComponentKind) -> Vec2 {
         ComponentKind::Not | ComponentKind::Switch | ComponentKind::Lamp => vec2(40.0, 40.0),
         ComponentKind::Clock => vec2(50.0, 40.0),
         ComponentKind::Dff => vec2(60.0, 60.0),
+        ComponentKind::Jk => vec2(60.0, 80.0),
     }
 }
 
@@ -59,6 +60,7 @@ pub fn input_pin_pos(c: &Component, index: usize) -> Pos2 {
     let y = match c.kind.input_count() {
         2 => [r.top() + 10.0, r.bottom() - 10.0][index],
         3 => [r.top() + 10.0, r.center().y, r.bottom() - 10.0][index],
+        4 => r.top() + 10.0 + 20.0 * index as f32,
         _ => r.center().y,
     };
     pos2(r.left() - PIN_LEAD, y)

@@ -11,7 +11,7 @@ If the file you name doesn't exist yet, you get an empty canvas and Save writes 
 
 ## Using it
 
-- **Place a part:** pick a Switch, Clock, Lamp, gate (AND, NAND, OR, NOR, XOR, XNOR, NOT) or D flip-flop
+- **Place a part:** pick a Switch, Clock, Lamp, gate (AND, NAND, OR, NOR, XOR, XNOR, NOT), D flip-flop or JK flip-flop
   in the toolbar, then click the canvas. Hold Shift to place several; Esc goes back to Select.
   Right-clicking empty canvas also offers a list of parts to place there.
 - **Wire:** drag from one pin to another, output to input or input to output. Dropping on
@@ -39,6 +39,11 @@ If the file you name doesn't exist yet, you get an empty canvas and Save writes 
   counts as an edge, only a clock or switch changing level does. For a ripple counter, wire
   each stage's Q' to its own D and to the next stage's clock, and all the resets to one
   switch.
+- **JK flip-flop:** inputs are J (top), the clock, K and reset (bottom); outputs are Q and
+  Q' like the D flip-flop's, and it behaves the same way for edges and reset. On a rising
+  clock edge, J=K=0 holds Q, J=1 alone sets it, K=1 alone clears it, and J=K=1 toggles it.
+  All flip-flops that see an edge sample together, so a synchronous counter (every clock
+  input on one clock, J and K of each stage fed from the stages before it) counts correctly.
 - **Move:** drag a part (it snaps to the grid). Drag empty space to pan.
 - **Delete:** click a part or wire and press Del (or the Delete button), or right-click it.
 - **Undo:** Ctrl+Z undoes, Ctrl+Shift+Z or Ctrl+Y redoes (also in the Edit menu). Every
