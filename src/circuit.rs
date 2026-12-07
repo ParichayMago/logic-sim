@@ -1,0 +1,510 @@
+//! The circuit model and its simulation, independent of any drawing code.
+
+use std::collections::HashMap;
+
+use egui::Pos2;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct ComponentId(u64);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ComponentKind {
+    Switch,
+    Lamp,
+    And,
+    Or,
+    Xor,
+    Not,
+}
+
+impl ComponentKind {
+    pub const ALL: [Self; 6] = [
+        Self::Switch,
+        Self::Lamp,
+        Self::And,
+        Self::Or,
+        Self::Xor,
+        Self::Not,
+    ];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Switch => "Switch",
+            Self::Lamp => "Lamp",
+            Self::And => "AND",
+            Self::Or => "OR",
+            Self::Xor => "XOR",
+            Self::Not => "NOT",
+        }
+    }
+
+    pub fn input_count(self) -> usize {
+        match self {
+            Self::Switch => 0,
+            Self::Lamp | Self::Not => 1,
+            Self::And | Self::Or | Self::Xor => 2,
+        }
+    }
+
+    pub fn output_count(self) -> usize {
+        match self {
+            Self::Lamp => 0,
+            _ => 1,
+        }
+    }
+
+    /// For a lamp the result is whether it is lit; for everything else it is the output.
+    fn evaluate(self, inputs: &[bool], switch_on: bool) -> bool {
+        match self {
+            Self::Switch => switch_on,
+            Self::Lamp => inputs[0],
+            Self::And => inputs[0] && inputs[1],
+            Self::Or => inputs[0] || inputs[1],
+            Self::Xor => inputs[0] ^ inputs[1],
+            Self::Not => !inputs[0],
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct InputPin {
+    pub component: ComponentId,
+    pub index: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct OutputPin {
+    pub component: ComponentId,
+    pub index: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Pin {
+    Input(InputPin),
+    Output(OutputPin),
+}
+
+impl Pin {
+    pub fn component(self) -> ComponentId {
+        match self {
+            Pin::Input(p) => p.component,
+            Pin::Output(p) => p.component,
+        }
+    }
+}
+
+/// A wire runs from an output to an input. An input has at most one wire,
+/// so the input pin also identifies the wire.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Wire {
+    pub from: OutputPin,
+    pub to: InputPin,
+}
+
+#[derive(Clone, Debug)]
+pub struct Component {
+    pub id: ComponentId,
+    pub kind: ComponentKind,
+    /// Top-left corner of the body, in canvas coordinates.
+    pub pos: Pos2,
+    pub label: String,
+    /// Only meaningful for switches.
+    pub switch_on: bool,
+    /// Output level for gates and switches; whether a lamp is lit.
+    value: bool,
+}
+
+impl Component {
+    pub fn value(&self) -> bool {
+        self.value
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConnectError {
+    BothInputs,
+    BothOutputs,
+    NoSuchPin,
+}
+
+#[derive(Default, Clone, Debug)]
+pub struct Circuit {
+    components: Vec<Component>,
+    wires: Vec<Wire>,
+    next_id: u64,
+    stable: bool,
+}
+
+impl Circuit {
+    pub fn new() -> Self {
+        Self {
+            stable: true,
+            ..Default::default()
+        }
+    }
+
+    pub fn components(&self) -> &[Component] {
+        &self.components
+    }
+
+    pub fn wires(&self) -> &[Wire] {
+        &self.wires
+    }
+
+    pub fn component(&self, id: ComponentId) -> Option<&Component> {
+        self.components.iter().find(|c| c.id == id)
+    }
+
+    fn component_mut(&mut self, id: ComponentId) -> Option<&mut Component> {
+        self.components.iter_mut().find(|c| c.id == id)
+    }
+
+    /// False when the last simulation hit a feedback loop that keeps oscillating.
+    pub fn is_stable(&self) -> bool {
+        self.stable
+    }
+
+    pub fn add(&mut self, kind: ComponentKind, pos: Pos2) -> ComponentId {
+        let id = ComponentId(self.next_id);
+        self.next_id += 1;
+        let label = self.next_label(kind);
+        self.components.push(Component {
+            id,
+            kind,
+            pos,
+            label,
+            switch_on: false,
+            value: false,
+        });
+        self.simulate();
+        id
+    }
+
+    /// Switches are named A, B, C, … and lamps Y1, Y2, …, like on a lab sheet.
+    fn next_label(&self, kind: ComponentKind) -> String {
+        let taken = |label: &str| self.components.iter().any(|c| c.label == label);
+        match kind {
+            ComponentKind::Switch => {
+                let letters = ('A'..='Z').map(String::from);
+                let numbered = (1..).map(|n| format!("S{n}"));
+                letters.chain(numbered).find(|l| !taken(l)).unwrap()
+            }
+            ComponentKind::Lamp => (1..).map(|n| format!("Y{n}")).find(|l| !taken(l)).unwrap(),
+            _ => String::new(),
+        }
+    }
+
+    pub fn move_to(&mut self, id: ComponentId, pos: Pos2) {
+        if let Some(c) = self.component_mut(id) {
+            c.pos = pos;
+        }
+    }
+
+    pub fn remove(&mut self, id: ComponentId) {
+        self.components.retain(|c| c.id != id);
+        self.wires
+            .retain(|w| w.from.component != id && w.to.component != id);
+        self.simulate();
+    }
+
+    pub fn clear(&mut self) {
+        *self = Self::new();
+    }
+
+    fn pin_exists(&self, pin: Pin) -> bool {
+        let Some(c) = self.component(pin.component()) else {
+            return false;
+        };
+        match pin {
+            Pin::Input(p) => p.index < c.kind.input_count(),
+            Pin::Output(p) => p.index < c.kind.output_count(),
+        }
+    }
+
+    /// Connects two pins in either order. Wiring into an input that already
+    /// has a wire replaces that wire.
+    pub fn connect(&mut self, a: Pin, b: Pin) -> Result<Wire, ConnectError> {
+        let wire = match (a, b) {
+            (Pin::Output(from), Pin::Input(to)) | (Pin::Input(to), Pin::Output(from)) => {
+                Wire { from, to }
+            }
+            (Pin::Input(_), Pin::Input(_)) => return Err(ConnectError::BothInputs),
+            (Pin::Output(_), Pin::Output(_)) => return Err(ConnectError::BothOutputs),
+        };
+        if !self.pin_exists(a) || !self.pin_exists(b) {
+            return Err(ConnectError::NoSuchPin);
+        }
+        self.wires.retain(|w| w.to != wire.to);
+        self.wires.push(wire);
+        self.simulate();
+        Ok(wire)
+    }
+
+    pub fn disconnect(&mut self, to: InputPin) {
+        self.wires.retain(|w| w.to != to);
+        self.simulate();
+    }
+
+    pub fn wire_into(&self, to: InputPin) -> Option<Wire> {
+        self.wires.iter().copied().find(|w| w.to == to)
+    }
+
+    pub fn toggle_switch(&mut self, id: ComponentId) {
+        if let Some(c) = self.component_mut(id)
+            && c.kind == ComponentKind::Switch
+        {
+            c.switch_on = !c.switch_on;
+            self.simulate();
+        }
+    }
+
+    /// Logic level on an input pin. Unconnected inputs read as 0.
+    pub fn input_value(&self, pin: InputPin) -> bool {
+        self.wire_into(pin)
+            .is_some_and(|w| self.output_value(w.from))
+    }
+
+    pub fn output_value(&self, pin: OutputPin) -> bool {
+        self.component(pin.component).is_some_and(|c| c.value)
+    }
+
+    /// Settles every value. Components are updated in place, one after another,
+    /// until nothing changes, so cross-coupled latches pick a state instead of
+    /// oscillating. A loop that never settles (a NOT gate feeding itself) stops
+    /// after a bounded number of passes and marks the circuit unstable.
+    pub fn simulate(&mut self) {
+        let index: HashMap<ComponentId, usize> = self
+            .components
+            .iter()
+            .enumerate()
+            .map(|(i, c)| (c.id, i))
+            .collect();
+        let drivers: HashMap<InputPin, usize> = self
+            .wires
+            .iter()
+            .map(|w| (w.to, index[&w.from.component]))
+            .collect();
+
+        let max_passes = 2 * self.components.len() + 8;
+        let mut inputs = Vec::with_capacity(2);
+        self.stable = false;
+        for _ in 0..max_passes {
+            let mut changed = false;
+            for i in 0..self.components.len() {
+                let c = &self.components[i];
+                inputs.clear();
+                inputs.extend((0..c.kind.input_count()).map(|index| {
+                    let pin = InputPin {
+                        component: c.id,
+                        index,
+                    };
+                    drivers.get(&pin).is_some_and(|&d| self.components[d].value)
+                }));
+                let value = c.kind.evaluate(&inputs, c.switch_on);
+                if value != c.value {
+                    self.components[i].value = value;
+                    changed = true;
+                }
+            }
+            if !changed {
+                self.stable = true;
+                break;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn input(component: ComponentId, index: usize) -> Pin {
+        Pin::Input(InputPin { component, index })
+    }
+
+    fn output(component: ComponentId) -> Pin {
+        Pin::Output(OutputPin {
+            component,
+            index: 0,
+        })
+    }
+
+    fn lit(c: &Circuit, lamp: ComponentId) -> bool {
+        c.component(lamp).unwrap().value()
+    }
+
+    fn set(c: &mut Circuit, switch: ComponentId, on: bool) {
+        if c.component(switch).unwrap().switch_on != on {
+            c.toggle_switch(switch);
+        }
+    }
+
+    /// Two switches into a gate into a lamp; returns (a, b, lamp).
+    fn two_input(kind: ComponentKind) -> (Circuit, ComponentId, ComponentId, ComponentId) {
+        let mut c = Circuit::new();
+        let a = c.add(ComponentKind::Switch, Pos2::ZERO);
+        let b = c.add(ComponentKind::Switch, Pos2::ZERO);
+        let g = c.add(kind, Pos2::ZERO);
+        let y = c.add(ComponentKind::Lamp, Pos2::ZERO);
+        c.connect(output(a), input(g, 0)).unwrap();
+        c.connect(input(g, 1), output(b)).unwrap();
+        c.connect(output(g), input(y, 0)).unwrap();
+        (c, a, b, y)
+    }
+
+    #[test]
+    fn truth_tables() {
+        let cases: [(ComponentKind, [bool; 4]); 3] = [
+            (ComponentKind::And, [false, false, false, true]),
+            (ComponentKind::Or, [false, true, true, true]),
+            (ComponentKind::Xor, [false, true, true, false]),
+        ];
+        for (kind, expected) in cases {
+            let (mut c, a, b, y) = two_input(kind);
+            for (row, want) in expected.into_iter().enumerate() {
+                set(&mut c, a, row & 2 != 0);
+                set(&mut c, b, row & 1 != 0);
+                assert_eq!(lit(&c, y), want, "{} row {row:02b}", kind.name());
+            }
+        }
+    }
+
+    #[test]
+    fn not_gate_and_unconnected_inputs() {
+        let mut c = Circuit::new();
+        let n = c.add(ComponentKind::Not, Pos2::ZERO);
+        let y = c.add(ComponentKind::Lamp, Pos2::ZERO);
+        c.connect(output(n), input(y, 0)).unwrap();
+        assert!(lit(&c, y), "NOT of a floating input reads as NOT 0");
+
+        let a = c.add(ComponentKind::Switch, Pos2::ZERO);
+        c.connect(output(a), input(n, 0)).unwrap();
+        assert!(lit(&c, y));
+        c.toggle_switch(a);
+        assert!(!lit(&c, y));
+    }
+
+    #[test]
+    fn labels_skip_names_in_use() {
+        let mut c = Circuit::new();
+        let a = c.add(ComponentKind::Switch, Pos2::ZERO);
+        let b = c.add(ComponentKind::Switch, Pos2::ZERO);
+        let y1 = c.add(ComponentKind::Lamp, Pos2::ZERO);
+        assert_eq!(c.component(a).unwrap().label, "A");
+        assert_eq!(c.component(b).unwrap().label, "B");
+        assert_eq!(c.component(y1).unwrap().label, "Y1");
+        c.remove(a);
+        let again = c.add(ComponentKind::Switch, Pos2::ZERO);
+        assert_eq!(c.component(again).unwrap().label, "A");
+    }
+
+    #[test]
+    fn rewiring_an_input_replaces_the_old_wire() {
+        let (mut c, a, b, y) = two_input(ComponentKind::And);
+        let g = c
+            .wire_into(InputPin {
+                component: y,
+                index: 0,
+            })
+            .unwrap()
+            .from
+            .component;
+        c.connect(output(b), input(g, 0)).unwrap();
+        assert_eq!(
+            c.wires().len(),
+            3,
+            "switch A's wire was replaced, not added to"
+        );
+        let into_g0 = c
+            .wire_into(InputPin {
+                component: g,
+                index: 0,
+            })
+            .unwrap();
+        assert_eq!(into_g0.from.component, b);
+        set(&mut c, a, false);
+        set(&mut c, b, true);
+        assert!(lit(&c, y), "both gate inputs now come from B");
+    }
+
+    #[test]
+    fn invalid_connections_are_rejected() {
+        let (mut c, a, b, y) = two_input(ComponentKind::Or);
+        assert_eq!(
+            c.connect(output(a), output(b)),
+            Err(ConnectError::BothOutputs)
+        );
+        assert_eq!(
+            c.connect(input(y, 0), input(y, 0)),
+            Err(ConnectError::BothInputs)
+        );
+        assert_eq!(
+            c.connect(output(a), input(y, 1)),
+            Err(ConnectError::NoSuchPin)
+        );
+        assert_eq!(
+            c.connect(output(y), input(y, 0)),
+            Err(ConnectError::NoSuchPin)
+        );
+    }
+
+    #[test]
+    fn removing_a_component_removes_its_wires() {
+        let (mut c, a, _b, y) = two_input(ComponentKind::Or);
+        set(&mut c, a, true);
+        assert!(lit(&c, y));
+        let g = c
+            .wire_into(InputPin {
+                component: y,
+                index: 0,
+            })
+            .unwrap()
+            .from
+            .component;
+        c.remove(g);
+        assert!(c.wires().is_empty());
+        assert!(!lit(&c, y));
+    }
+
+    #[test]
+    fn cross_coupled_latch_holds_state() {
+        // SR latch from two NOR gates (OR + NOT), active-high set/reset.
+        let mut c = Circuit::new();
+        let s = c.add(ComponentKind::Switch, Pos2::ZERO);
+        let r = c.add(ComponentKind::Switch, Pos2::ZERO);
+        let or_q = c.add(ComponentKind::Or, Pos2::ZERO);
+        let q = c.add(ComponentKind::Not, Pos2::ZERO);
+        let or_qn = c.add(ComponentKind::Or, Pos2::ZERO);
+        let qn = c.add(ComponentKind::Not, Pos2::ZERO);
+        let lamp = c.add(ComponentKind::Lamp, Pos2::ZERO);
+        c.connect(output(r), input(or_q, 0)).unwrap();
+        c.connect(output(qn), input(or_q, 1)).unwrap();
+        c.connect(output(or_q), input(q, 0)).unwrap();
+        c.connect(output(s), input(or_qn, 0)).unwrap();
+        c.connect(output(q), input(or_qn, 1)).unwrap();
+        c.connect(output(or_qn), input(qn, 0)).unwrap();
+        c.connect(output(q), input(lamp, 0)).unwrap();
+        assert!(c.is_stable());
+
+        set(&mut c, s, true);
+        set(&mut c, s, false);
+        assert!(lit(&c, lamp), "set, then hold");
+        set(&mut c, r, true);
+        set(&mut c, r, false);
+        assert!(!lit(&c, lamp), "reset, then hold");
+        assert!(c.is_stable());
+    }
+
+    #[test]
+    fn ring_oscillator_is_reported_unstable() {
+        let mut c = Circuit::new();
+        let n = c.add(ComponentKind::Not, Pos2::ZERO);
+        c.connect(output(n), input(n, 0)).unwrap();
+        assert!(!c.is_stable());
+        c.disconnect(InputPin {
+            component: n,
+            index: 0,
+        });
+        assert!(c.is_stable());
+    }
+}

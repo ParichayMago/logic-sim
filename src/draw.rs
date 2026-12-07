@@ -1,0 +1,207 @@
+//! Painting components and wires. Everything here takes screen coordinates.
+
+use egui::epaint::{CubicBezierShape, Mesh};
+use egui::{Align2, Color32, FontId, Painter, Pos2, Rect, Shape, Stroke, StrokeKind, pos2, vec2};
+
+use crate::circuit::ComponentKind;
+
+pub const HIGH: Color32 = Color32::from_rgb(80, 220, 100);
+pub const LOW: Color32 = Color32::from_rgb(90, 100, 110);
+pub const SELECTED: Color32 = Color32::from_rgb(110, 170, 255);
+const OUTLINE: Color32 = Color32::from_gray(210);
+const BODY: Color32 = Color32::from_gray(48);
+const LAMP_ON: Color32 = Color32::from_rgb(255, 210, 60);
+const LAMP_OFF: Color32 = Color32::from_gray(60);
+
+pub fn level_color(high: bool) -> Color32 {
+    if high { HIGH } else { LOW }
+}
+
+pub fn wire(painter: &Painter, curve: [Pos2; 4], high: bool, selected: bool) {
+    if selected {
+        painter.add(CubicBezierShape::from_points_stroke(
+            curve,
+            false,
+            Color32::TRANSPARENT,
+            Stroke::new(6.0, SELECTED.gamma_multiply(0.6)),
+        ));
+    }
+    painter.add(CubicBezierShape::from_points_stroke(
+        curve,
+        false,
+        Color32::TRANSPARENT,
+        Stroke::new(if high { 3.0 } else { 2.0 }, level_color(high)),
+    ));
+}
+
+pub fn pin(painter: &Painter, at: Pos2, high: bool, hovered: bool) {
+    let radius = if hovered { 5.5 } else { 3.5 };
+    painter.circle_filled(at, radius, level_color(high));
+    if hovered {
+        painter.circle_stroke(at, radius + 1.5, Stroke::new(1.5, Color32::WHITE));
+    }
+}
+
+pub struct Body<'a> {
+    pub kind: ComponentKind,
+    pub rect: Rect,
+    pub label: &'a str,
+    pub value: bool,
+    pub input_pins: &'a [(Pos2, bool)],
+    pub output_pin: Option<Pos2>,
+    pub selected: bool,
+}
+
+pub fn body(painter: &Painter, b: &Body<'_>) {
+    let stroke = Stroke::new(
+        if b.selected { 2.5 } else { 1.5 },
+        if b.selected { SELECTED } else { OUTLINE },
+    );
+    let r = b.rect;
+    let (x0, x1, y0, y1, ym) = (r.left(), r.right(), r.top(), r.bottom(), r.center().y);
+
+    // Leads from the pins into the body; `input_reach` is where they end.
+    let lead = |from: Pos2, to_x: f32, high: bool| {
+        painter.line_segment(
+            [from, pos2(to_x, from.y)],
+            Stroke::new(2.0, level_color(high)),
+        );
+    };
+    let input_reach = match b.kind {
+        ComponentKind::Or | ComponentKind::Xor => x0 + 6.0,
+        ComponentKind::Lamp => r.center().x - 16.0,
+        _ => x0,
+    };
+    for &(at, high) in b.input_pins {
+        lead(at, input_reach, high);
+    }
+    if let Some(at) = b.output_pin {
+        lead(at, x1, b.value);
+    }
+
+    match b.kind {
+        ComponentKind::And => {
+            let radius = r.height() / 2.0;
+            let cx = x1 - radius;
+            let mut points = vec![pos2(x0, y0)];
+            points.extend(arc(pos2(cx, ym), radius, -90.0, 90.0));
+            points.push(pos2(x0, y1));
+            filled_outline(painter, points, pos2(x0 + r.width() * 0.4, ym), stroke);
+        }
+        ComponentKind::Or => or_shape(painter, r, stroke),
+        ComponentKind::Xor => {
+            let body = Rect::from_min_max(pos2(x0 + 7.0, y0), r.max);
+            or_shape(painter, body, stroke);
+            let back: Vec<Pos2> = (0..=16)
+                .map(|i| {
+                    quad(
+                        pos2(x0, y0),
+                        pos2(x0 + 14.0, ym),
+                        pos2(x0, y1),
+                        i as f32 / 16.0,
+                    )
+                })
+                .collect();
+            painter.add(Shape::line(back, stroke));
+        }
+        ComponentKind::Not => {
+            let bubble = 4.0;
+            let tip = pos2(x1 - 2.0 * bubble - 1.0, ym);
+            let points = vec![pos2(x0, y0 + 4.0), tip, pos2(x0, y1 - 4.0)];
+            filled_outline(painter, points, pos2(x0 + 10.0, ym), stroke);
+            let c = pos2(x1 - bubble, ym);
+            painter.circle_filled(c, bubble, BODY);
+            painter.circle_stroke(c, bubble, stroke);
+        }
+        ComponentKind::Switch => {
+            painter.rect_filled(r, 6.0, BODY);
+            painter.rect_stroke(r, 6.0, stroke, StrokeKind::Inside);
+            let track = Rect::from_center_size(r.center(), vec2(26.0, 14.0));
+            painter.rect_filled(
+                track,
+                7.0,
+                if b.value {
+                    HIGH.gamma_multiply(0.7)
+                } else {
+                    LOW
+                },
+            );
+            let knob_x = if b.value {
+                track.right() - 7.0
+            } else {
+                track.left() + 7.0
+            };
+            painter.circle_filled(pos2(knob_x, track.center().y), 5.5, Color32::WHITE);
+            painter.text(
+                pos2(r.center().x, r.bottom() - 2.0),
+                Align2::CENTER_BOTTOM,
+                if b.value { "1" } else { "0" },
+                FontId::monospace(9.0),
+                OUTLINE,
+            );
+        }
+        ComponentKind::Lamp => {
+            let c = r.center();
+            if b.value {
+                painter.circle_filled(c, 20.0, LAMP_ON.gamma_multiply(0.25));
+            }
+            painter.circle_filled(c, 16.0, if b.value { LAMP_ON } else { LAMP_OFF });
+            painter.circle_stroke(c, 16.0, stroke);
+        }
+    }
+
+    if !b.label.is_empty() {
+        painter.text(
+            pos2(r.center().x, y0 - 3.0),
+            Align2::CENTER_BOTTOM,
+            b.label,
+            FontId::proportional(13.0),
+            OUTLINE,
+        );
+    }
+}
+
+fn or_shape(painter: &Painter, r: Rect, stroke: Stroke) {
+    let (x0, x1, y0, y1, ym) = (r.left(), r.right(), r.top(), r.bottom(), r.center().y);
+    let tip = pos2(x1, ym);
+    let steps = 16;
+    let t = |i: usize| i as f32 / steps as f32;
+    let mut points = Vec::new();
+    points
+        .extend((0..steps).map(|i| quad(pos2(x0, y0), pos2(x0 + r.width() * 0.6, y0), tip, t(i))));
+    points
+        .extend((0..steps).map(|i| quad(tip, pos2(x0 + r.width() * 0.6, y1), pos2(x0, y1), t(i))));
+    points.extend((0..steps).map(|i| quad(pos2(x0, y1), pos2(x0 + 14.0, ym), pos2(x0, y0), t(i))));
+    filled_outline(painter, points, pos2(x0 + r.width() * 0.45, ym), stroke);
+}
+
+/// Fills a polygon that is star-shaped around `center`, then outlines it.
+fn filled_outline(painter: &Painter, points: Vec<Pos2>, center: Pos2, stroke: Stroke) {
+    let mut mesh = Mesh::default();
+    mesh.colored_vertex(center, BODY);
+    for &p in &points {
+        mesh.colored_vertex(p, BODY);
+    }
+    let n = points.len() as u32;
+    for i in 0..n {
+        mesh.add_triangle(0, 1 + i, 1 + (i + 1) % n);
+    }
+    painter.add(Shape::mesh(mesh));
+    painter.add(Shape::closed_line(points, stroke));
+}
+
+fn arc(center: Pos2, radius: f32, from_deg: f32, to_deg: f32) -> impl Iterator<Item = Pos2> {
+    let steps = 24;
+    (0..=steps).map(move |i| {
+        let a = (from_deg + (to_deg - from_deg) * i as f32 / steps as f32).to_radians();
+        center + radius * vec2(a.cos(), a.sin())
+    })
+}
+
+fn quad(a: Pos2, c: Pos2, b: Pos2, t: f32) -> Pos2 {
+    let u = 1.0 - t;
+    pos2(
+        u * u * a.x + 2.0 * u * t * c.x + t * t * b.x,
+        u * u * a.y + 2.0 * u * t * c.y + t * t * b.y,
+    )
+}

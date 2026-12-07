@@ -1,0 +1,93 @@
+//! Sizes and pin positions of components, in canvas coordinates.
+
+use egui::{Pos2, Rect, Vec2, pos2, vec2};
+
+use crate::circuit::{Component, ComponentKind, InputPin, OutputPin, Pin};
+
+pub const GRID: f32 = 10.0;
+/// Pins sit at the end of a short lead sticking out of the body.
+pub const PIN_LEAD: f32 = 10.0;
+pub const PIN_HIT_RADIUS: f32 = 8.0;
+
+pub fn body_size(kind: ComponentKind) -> Vec2 {
+    match kind {
+        ComponentKind::And | ComponentKind::Or | ComponentKind::Xor => vec2(50.0, 40.0),
+        ComponentKind::Not | ComponentKind::Switch | ComponentKind::Lamp => vec2(40.0, 40.0),
+    }
+}
+
+pub fn body_rect(c: &Component) -> Rect {
+    Rect::from_min_size(c.pos, body_size(c.kind))
+}
+
+pub fn snap(p: Pos2) -> Pos2 {
+    pos2((p.x / GRID).round() * GRID, (p.y / GRID).round() * GRID)
+}
+
+/// Where a component's top-left goes so that its body is centred on `p`.
+pub fn placement_for_center(kind: ComponentKind, p: Pos2) -> Pos2 {
+    snap(p - body_size(kind) / 2.0)
+}
+
+pub fn input_pin_pos(c: &Component, index: usize) -> Pos2 {
+    let r = body_rect(c);
+    let y = match c.kind.input_count() {
+        2 => [r.top() + 10.0, r.bottom() - 10.0][index],
+        _ => r.center().y,
+    };
+    pos2(r.left() - PIN_LEAD, y)
+}
+
+pub fn output_pin_pos(c: &Component, _index: usize) -> Pos2 {
+    let r = body_rect(c);
+    pos2(r.right() + PIN_LEAD, r.center().y)
+}
+
+/// Control points of the curve from an output pin to an input pin.
+pub fn wire_curve(from: Pos2, to: Pos2) -> [Pos2; 4] {
+    let reach = ((to.x - from.x).abs() / 2.0).max(30.0);
+    [from, from + vec2(reach, 0.0), to - vec2(reach, 0.0), to]
+}
+
+pub fn wire_polyline(from: Pos2, to: Pos2) -> Vec<Pos2> {
+    egui::epaint::CubicBezierShape::from_points_stroke(
+        wire_curve(from, to),
+        false,
+        egui::Color32::TRANSPARENT,
+        egui::Stroke::NONE,
+    )
+    .flatten(Some(0.5))
+}
+
+pub fn distance_to_polyline(p: Pos2, line: &[Pos2]) -> f32 {
+    line.windows(2)
+        .map(|seg| {
+            let (a, b) = (seg[0], seg[1]);
+            let ab = b - a;
+            let t = if ab.length_sq() > 0.0 {
+                ((p - a).dot(ab) / ab.length_sq()).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            p.distance(a + ab * t)
+        })
+        .fold(f32::INFINITY, f32::min)
+}
+
+pub fn pins(c: &Component) -> impl Iterator<Item = (Pin, Pos2)> + '_ {
+    let inputs = (0..c.kind.input_count()).map(move |index| {
+        let pin = InputPin {
+            component: c.id,
+            index,
+        };
+        (Pin::Input(pin), input_pin_pos(c, index))
+    });
+    let outputs = (0..c.kind.output_count()).map(move |index| {
+        let pin = OutputPin {
+            component: c.id,
+            index,
+        };
+        (Pin::Output(pin), output_pin_pos(c, index))
+    });
+    inputs.chain(outputs)
+}
