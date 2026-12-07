@@ -77,8 +77,10 @@ If the file you name doesn't exist yet, you get an empty canvas and Save writes 
   band that changes where any of its bits changes, with the value in decimal (0 to 7 for
   three bits) written in it. It is a row like any other: the × removes it, markers and the
   line above the diagram read it as a number, and Export PNG draws it too. The small
-  dec/bin button on a bus row switches between decimal and binary; binary writes every bit,
-  leading zeros included (`001`, not `1`), so a bit that is wired backwards stands out. The
+  dec/bin/hex button on a bus row steps through decimal, binary and hexadecimal. Binary
+  writes every bit and hex every four bits, leading zeros included (`001`, not `1`; `0003`,
+  not `3`, for 3 on sixteen bits; hex digits are capitals), so a bit that is wired backwards
+  stands out and wide values keep a fixed width. The
   choice shows in the diagram, the marker line and the exported picture (which shrinks the
   digits and widens the columns a little when long runs need the room), and Clear keeps it. A bus takes
   2 to 16 signals, and disappears if one of its parts is deleted.

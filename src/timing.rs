@@ -81,13 +81,34 @@ pub enum BusFormat {
     Decimal,
     /// Base 2 with a digit for every bit, so 1 on three bits is `001`.
     Binary,
+    /// Base 16 in capitals with a digit for every four bits (the last group may
+    /// be shorter), so 3 on sixteen bits is `0003`.
+    Hex,
 }
 
 impl BusFormat {
-    pub fn other(self) -> Self {
+    /// The format after this one when the row's button is clicked.
+    pub fn next(self) -> Self {
         match self {
             BusFormat::Decimal => BusFormat::Binary,
-            BusFormat::Binary => BusFormat::Decimal,
+            BusFormat::Binary => BusFormat::Hex,
+            BusFormat::Hex => BusFormat::Decimal,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            BusFormat::Decimal => "decimal",
+            BusFormat::Binary => "binary",
+            BusFormat::Hex => "hexadecimal",
+        }
+    }
+
+    fn short_name(self) -> &'static str {
+        match self {
+            BusFormat::Decimal => "dec",
+            BusFormat::Binary => "bin",
+            BusFormat::Hex => "hex",
         }
     }
 }
@@ -865,14 +886,12 @@ impl Timing {
                     ),
                     vec2(FORMAT_WIDTH, REMOVE_SIZE),
                 );
-                let text = match trace.format {
-                    BusFormat::Decimal => "dec",
-                    BusFormat::Binary => "bin",
-                };
-                let tip = match trace.format {
-                    BusFormat::Decimal => "Written in decimal. Click to write it in binary.",
-                    BusFormat::Binary => "Written in binary. Click to write it in decimal.",
-                };
+                let text = trace.format.short_name();
+                let tip = format!(
+                    "Written in {}. Click to write it in {}.",
+                    trace.format.name(),
+                    trace.format.next().name()
+                );
                 if ui
                     .put(area, egui::Button::new(text).small())
                     .on_hover_text(tip)
@@ -981,7 +1000,7 @@ impl Timing {
         if let Some(row) = flip_format
             && let Some(format) = self.bus_format(row)
         {
-            self.set_bus_format(row, format.other());
+            self.set_bus_format(row, format.next());
         }
         if let Some(row) = remove {
             self.remove_row(row);
@@ -997,6 +1016,7 @@ pub fn value_text(bits: usize, format: BusFormat, value: Option<u32>) -> String 
         (1, _, Some(v)) => v.to_string(),
         (_, BusFormat::Decimal, Some(v)) => v.to_string(),
         (bits, BusFormat::Binary, Some(v)) => format!("{v:0bits$b}"),
+        (bits, BusFormat::Hex, Some(v)) => format!("{v:0digits$X}", digits = bits.div_ceil(4)),
     }
 }
 

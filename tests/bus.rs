@@ -196,7 +196,7 @@ fn binary_text_keeps_every_leading_zero() {
 }
 
 #[test]
-fn a_bus_switches_between_decimal_and_binary_and_keeps_the_choice() {
+fn a_bus_switches_format_and_keeps_the_choice() {
     let (app, lab) = counter_app();
     let mut h = harness_for(app);
     h.state_mut().show_bus_in_timing(bits(&lab));
@@ -214,7 +214,14 @@ fn a_bus_switches_between_decimal_and_binary_and_keeps_the_choice() {
     h.run();
     assert_eq!(h.state().timing.bus_format(0), Some(BusFormat::Binary));
 
+    // A third click goes on to hex (4 is 4 there too) and a fourth comes back round.
     h.get_by_label("bin").click();
+    h.run();
+    assert_eq!(h.state().timing.bus_format(0), Some(BusFormat::Hex));
+    h.state_mut().timing.click_step(0);
+    h.run();
+    h.get_by_label_contains("A at step 0: Y3 Y2 Y1=4").hover();
+    h.get_by_label("hex").click();
     h.run();
     assert_eq!(h.state().timing.bus_format(0), Some(BusFormat::Decimal));
 }
@@ -286,5 +293,148 @@ fn preview() {
     }
     h.state_mut().timing.click_step(5);
     h.state_mut().timing.click_step(12);
+    assert!(h.state_mut().export_png(path.into()));
+}
+
+/// Sixteen switches A (lowest bit) to P (top bit) and a bus over them, top bit first.
+fn wide_bus() -> (H, Vec<ComponentId>, Vec<OutputPin>) {
+    let mut app = LogicSimApp::default();
+    let switches: Vec<ComponentId> = (0..16)
+        .map(|i| {
+            app.circuit.add(
+                ComponentKind::Switch,
+                egui::pos2(40.0 + 30.0 * i as f32, 60.0),
+            )
+        })
+        .collect();
+    let bits: Vec<OutputPin> = switches.iter().rev().map(|&s| out(s, 0)).collect();
+    let mut h = harness_for(app);
+    h.state_mut().show_bus_in_timing(bits.clone());
+    (h, switches, bits)
+}
+
+fn flip(h: &mut H, switch: ComponentId) {
+    h.state_mut().circuit.toggle_switch(switch);
+    h.state_mut().timing_step();
+}
+
+#[test]
+fn hex_text_keeps_a_digit_for_every_four_bits() {
+    let hex = |bits, v| value_text(bits, BusFormat::Hex, Some(v));
+    assert_eq!(hex(16, 3), "0003");
+    assert_eq!(hex(16, 0), "0000");
+    assert_eq!(hex(16, 0xA5), "00A5");
+    assert_eq!(hex(16, 0xBEEF), "BEEF");
+    assert_eq!(hex(8, 0x0F), "0F");
+    assert_eq!(hex(3, 5), "5");
+    assert_eq!(hex(5, 0x1F), "1F", "five bits need two digits");
+    assert_eq!(hex(5, 1), "01");
+    assert_eq!(value_text(16, BusFormat::Hex, None), "\u{2013}");
+}
+
+#[test]
+fn the_format_button_goes_decimal_binary_hex_and_round_again() {
+    let (mut h, switches, bits) = wide_bus();
+    assert_eq!(h.state().timing.bus_format(0), Some(BusFormat::Decimal));
+    flip(&mut h, switches[0]);
+    flip(&mut h, switches[1]);
+    h.state_mut().timing.click_step(2);
+    h.run();
+    h.get_by_label_contains("A at step 2: P O N M L K J I H G F E D C B A=3")
+        .hover();
+
+    h.get_by_label("dec").click();
+    h.run();
+    assert_eq!(h.state().timing.bus_format(0), Some(BusFormat::Binary));
+    h.get_by_label_contains("=0000000000000011").hover();
+
+    h.get_by_label("bin").click();
+    h.run();
+    assert_eq!(h.state().timing.bus_format(0), Some(BusFormat::Hex));
+    h.get_by_label_contains("=0003").hover();
+    assert_eq!(h.state().timing.buses(), [bits]);
+
+    h.get_by_label("Clear").click();
+    h.run();
+    assert_eq!(h.state().timing.bus_format(0), Some(BusFormat::Hex));
+
+    h.get_by_label("hex").click();
+    h.run();
+    assert_eq!(h.state().timing.bus_format(0), Some(BusFormat::Decimal));
+}
+
+#[test]
+fn the_png_writes_a_wide_bus_in_hex_with_its_leading_zeros() {
+    let (mut h, switches, _) = wide_bus();
+    // 0, then 1, then 3 and 7: the first stretch is the one to look at.
+    flip(&mut h, switches[0]);
+    flip(&mut h, switches[1]);
+    flip(&mut h, switches[2]);
+    h.run();
+    let ink_in_run = |h: &H, column: usize| {
+        let snapshot = h.state().timing.snapshot(&h.state().circuit).unwrap();
+        let (picture, g) = export::render(&snapshot);
+        let (high, low) = (g.high_y(0) as u32 + 6, g.low_y(0) as u32 - 6);
+        let (x0, x1) = (
+            g.column_left(column) as u32 + 10,
+            g.column_left(column + 1) as u32 - 10,
+        );
+        (high..low)
+            .flat_map(|y| (x0..x1).map(move |x| (x, y)))
+            .filter(|&(x, y)| picture.pixel(x, y) < 128)
+            .count()
+    };
+    let decimal = ink_in_run(&h, 0);
+    h.state_mut().timing.set_bus_format(0, BusFormat::Hex);
+    let hex = ink_in_run(&h, 0);
+    assert!(decimal > 0);
+    assert!(
+        hex > decimal * 2,
+        "0000 has about four times the ink of 0: {hex} vs {decimal}"
+    );
+
+    let snapshot = h.state().timing.snapshot(&h.state().circuit).unwrap();
+    assert_eq!(snapshot.rows[0].format, BusFormat::Hex);
+    assert_eq!(snapshot.rows[0].bits, 16);
+    let values: Vec<_> = logic_sim::timing::runs(&snapshot.rows[0].values)
+        .iter()
+        .map(|run| value_text(16, BusFormat::Hex, Some(run.value)))
+        .collect();
+    assert_eq!(values, ["0000", "0001", "0003", "0007"]);
+}
+
+#[test]
+fn a_wide_bus_exports_without_dropping_its_numbers() {
+    let (mut h, switches, _) = wide_bus();
+    h.state_mut().timing.set_bus_format(0, BusFormat::Hex);
+    for step in 0..40 {
+        flip(&mut h, switches[step % 16]);
+    }
+    h.run();
+    let snapshot = h.state().timing.snapshot(&h.state().circuit).unwrap();
+    let (picture, _) = export::render(&snapshot);
+    assert!(
+        picture.width < 4000,
+        "stays a printable size: {}",
+        picture.width
+    );
+    let dir = tempfile::tempdir().unwrap();
+    assert!(h.state_mut().export_png(dir.path().join("wide.png")));
+}
+
+/// `PREVIEW_PNG=/tmp/wide.png cargo test --test bus preview_wide` writes a 16-bit hex picture.
+#[test]
+fn preview_wide() {
+    let Ok(path) = std::env::var("PREVIEW_PNG") else {
+        return;
+    };
+    let (mut h, switches, _) = wide_bus();
+    h.state_mut().show_in_timing(out(switches[0], 0));
+    h.state_mut().show_in_timing(out(switches[1], 0));
+    h.state_mut().timing.set_bus_format(0, BusFormat::Hex);
+    for step in [0, 1, 2, 3, 0, 15, 14, 8, 4, 12, 13] {
+        flip(&mut h, switches[step]);
+    }
+    h.run();
     assert!(h.state_mut().export_png(path.into()));
 }
