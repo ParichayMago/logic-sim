@@ -17,7 +17,7 @@ use crate::file;
 use crate::history::History;
 use crate::layout::{self, GRID, PIN_HIT_RADIUS};
 use crate::route;
-use crate::timing::{self, Timing};
+use crate::timing::{self, ExportRange, Timing};
 
 const NEW: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::N);
 const OPEN: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::O);
@@ -82,7 +82,7 @@ enum DialogPurpose {
         then: Option<Discard>,
     },
     /// Write the timing diagram as a picture.
-    ExportPng,
+    ExportPng(ExportRange),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -215,8 +215,10 @@ impl LogicSimApp {
             .default_size(150.0)
             .show(ui, |ui| self.timing.ui(ui, &self.circuit))
             .inner;
-        if export && !self.modal_open() {
-            self.show_export_dialog();
+        if let Some(range) = export
+            && !self.modal_open()
+        {
+            self.show_export_dialog(range);
         }
         egui::CentralPanel::no_frame().show(ui, |ui| self.canvas(ui));
 
@@ -471,7 +473,7 @@ impl LogicSimApp {
         self.dialog_purpose = Some(DialogPurpose::SaveAs { then });
     }
 
-    fn show_export_dialog(&mut self) {
+    fn show_export_dialog(&mut self, range: ExportRange) {
         self.finish_rename(true);
         self.point_dialog_at_current_folder();
         let name = match &self.path {
@@ -481,22 +483,46 @@ impl LogicSimApp {
             ),
             None => "timing-diagram".to_owned(),
         };
+        let name = match (range, self.timing.markers()) {
+            (ExportRange::BetweenMarkers, [Some(a), Some(b)]) => {
+                format!("{name}-steps-{}-{}", a.min(b), a.max(b))
+            }
+            _ => name,
+        };
         let config = self.file_dialog.config_mut();
         config.default_file_name = format!("{name}.png");
         config.default_save_extension = Some(PNG_FILTER.to_owned());
         self.file_dialog.save_file();
-        self.dialog_purpose = Some(DialogPurpose::ExportPng);
+        self.dialog_purpose = Some(DialogPurpose::ExportPng(range));
     }
 
     /// Writes the whole timing diagram to `path` (adding `.png` if it has no
     /// extension) as dark lines on white. Returns false and shows an error if
     /// there is nothing to draw or writing fails.
-    pub fn export_png(&mut self, mut path: PathBuf) -> bool {
+    pub fn export_png(&mut self, path: PathBuf) -> bool {
+        self.export_png_range(path, ExportRange::Whole)
+    }
+
+    /// Like [`Self::export_png`] for just the steps from marker A to marker B,
+    /// which keep their step numbers, with only the wiring edits among them.
+    pub fn export_png_between_markers(&mut self, path: PathBuf) -> bool {
+        self.export_png_range(path, ExportRange::BetweenMarkers)
+    }
+
+    fn export_png_range(&mut self, mut path: PathBuf, range: ExportRange) -> bool {
         if path.extension().is_none() {
             path.set_extension("png");
         }
-        let Some(snapshot) = self.timing.snapshot(&self.circuit) else {
+        if self.timing.rows() == 0 {
             self.error = Some("Pick some signals for the timing diagram first.".to_owned());
+            return false;
+        }
+        let snapshot = match range {
+            ExportRange::Whole => self.timing.snapshot(&self.circuit),
+            ExportRange::BetweenMarkers => self.timing.snapshot_between_markers(&self.circuit),
+        };
+        let Some(snapshot) = snapshot else {
+            self.error = Some("Place markers A and B first.".to_owned());
             return false;
         };
         let (picture, _) = export::render(&snapshot);
@@ -521,8 +547,8 @@ impl LogicSimApp {
     fn file_dialog_picked(&mut self, path: PathBuf) {
         match self.dialog_purpose.take() {
             Some(DialogPurpose::Open) => self.load(path),
-            Some(DialogPurpose::ExportPng) => {
-                self.export_png(path);
+            Some(DialogPurpose::ExportPng(range)) => {
+                self.export_png_range(path, range);
             }
             Some(DialogPurpose::SaveAs { then }) => {
                 if self.save_as(path)

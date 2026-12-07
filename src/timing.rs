@@ -187,6 +187,14 @@ pub struct Snapshot {
     pub edits: Vec<Option<String>>,
 }
 
+/// Which part of the diagram an Export PNG button saves.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExportRange {
+    Whole,
+    /// The steps from marker A to marker B.
+    BetweenMarkers,
+}
+
 /// Zoom buttons and the like, applied the next time the diagram is drawn,
 /// when its width is known.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -394,7 +402,27 @@ impl Timing {
 
     /// The whole recorded diagram, or `None` with no signals picked.
     pub fn snapshot(&self, circuit: &Circuit) -> Option<Snapshot> {
-        if self.traces.is_empty() {
+        self.snapshot_columns(circuit, 0..self.kept)
+    }
+
+    /// The diagram from marker A to marker B, both steps included, keeping
+    /// their step numbers; `None` unless both markers are placed (and signals
+    /// are picked).
+    pub fn snapshot_between_markers(&self, circuit: &Circuit) -> Option<Snapshot> {
+        let [Some(a), Some(b)] = self.markers else {
+            return None;
+        };
+        let first_step = self.total - self.kept;
+        let (from, to) = (a.min(b).checked_sub(first_step)?, a.max(b) - first_step);
+        self.snapshot_columns(circuit, from..to + 1)
+    }
+
+    fn snapshot_columns(
+        &self,
+        circuit: &Circuit,
+        columns: std::ops::Range<usize>,
+    ) -> Option<Snapshot> {
+        if self.traces.is_empty() || columns.is_empty() || columns.end > self.kept {
             return None;
         }
         Some(Snapshot {
@@ -405,13 +433,12 @@ impl Timing {
                     name: t.source.name(circuit).unwrap_or_default(),
                     bits: t.source.bits(),
                     format: t.format,
-                    values: t.values.clone(),
+                    values: t.values[columns.clone()].to_vec(),
                 })
                 .collect(),
-            first_step: self.total - self.kept,
+            first_step: self.total - self.kept + columns.start,
             markers: self.markers,
-            edits: self
-                .edits
+            edits: self.edits[columns]
                 .iter()
                 .map(|e| e.as_deref().map(str::to_owned))
                 .collect(),
@@ -786,9 +813,9 @@ impl Timing {
     }
 
     /// Draws the toolbar and the diagram.
-    /// Returns true when the Export PNG button was clicked.
-    pub fn ui(&mut self, ui: &mut Ui, circuit: &Circuit) -> bool {
-        let mut export = false;
+    /// Returns which Export PNG button was clicked, if any.
+    pub fn ui(&mut self, ui: &mut Ui, circuit: &Circuit) -> Option<ExportRange> {
+        let mut export = None;
         ui.horizontal_wrapped(|ui| {
             ui.strong("Timing diagram");
             // Ticking several signals in a row shouldn't close the menu each time.
@@ -862,7 +889,17 @@ impl Timing {
                 .on_hover_text("Save the whole diagram as a picture for a report")
                 .clicked()
             {
-                export = true;
+                export = Some(ExportRange::Whole);
+            }
+            let between = ui.add_enabled(
+                !self.traces.is_empty() && self.markers.iter().all(Option::is_some),
+                egui::Button::new("Export A-B PNG\u{2026}"),
+            );
+            if between
+                .on_hover_text("Save only the steps from marker A to marker B, with their own step numbers")
+                .clicked()
+            {
+                export = Some(ExportRange::BetweenMarkers);
             }
             ui.weak(
                 "Click: marker \u{b7} Right-click: why \u{b7} Drag or scroll: look back \u{b7} Ctrl+scroll: zoom",

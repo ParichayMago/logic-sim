@@ -75,6 +75,10 @@ If the file you name doesn't exist yet, you get an empty canvas and Save writes 
   drawn as a dashed line down the step they made, tagged E1, E2, … with a diamond; a key
   under the rows lists each tag with its step and what changed ("E1  Step 3: Cut the wire
   from A into XOR 1 input 1"), and the picture grows wider if the key needs the room. The
+  Export A-B PNG… (enabled once both markers are placed) saves only the steps from marker
+  A to marker B, both included, with their own step numbers (an interval from step 11 to 18 is
+  numbered 11 to 18, not 0 to 7); its key lists just the wiring edits that made those steps,
+  and the file name is suggested as `counter-timing-steps-11-18.png`. The
   suggested file
   name comes from the circuit's file, such as `counter-timing.png`.
   **Why a step has its level:** right-click a step on a row (a left click only places a

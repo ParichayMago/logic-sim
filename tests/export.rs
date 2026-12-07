@@ -4,7 +4,7 @@ mod common;
 
 use common::*;
 use egui::pos2;
-use egui_kittest::kittest::{By, Queryable};
+use egui_kittest::kittest::{By, NodeT, Queryable};
 use logic_sim::LogicSimApp;
 use logic_sim::circuit::{ComponentId, ComponentKind, OutputPin};
 use logic_sim::export;
@@ -306,4 +306,148 @@ fn preview_edits() {
     h.run();
     click_at(&mut h, a);
     assert!(h.state_mut().export_png(path.into()));
+}
+
+/// A, B -> XOR -> Y1 with two wiring edits among the clicks: A's wire is cut at
+/// step 3 and put back at step 5.
+fn lab_with_two_edits(h: &mut H) {
+    use logic_sim::circuit::{InputPin, Pin};
+    let lab = build_xor_lab(h);
+    h.state_mut().show_in_timing(out(lab.lamp, 0));
+    h.state_mut().show_in_timing(out(lab.a, 0));
+    h.run();
+    let (a, b) = (body_center(h, lab.a), body_center(h, lab.b));
+    click_at(h, a);
+    click_at(h, b);
+    let pin = InputPin {
+        component: lab.gate,
+        index: 0,
+    };
+    h.state_mut().circuit.disconnect(pin);
+    h.run();
+    click_at(h, a);
+    h.state_mut()
+        .circuit
+        .connect(Pin::Output(out(lab.a, 0)), Pin::Input(pin))
+        .unwrap();
+    h.run();
+    click_at(h, b);
+    click_at(h, a);
+    assert_eq!(h.state().timing.steps(), 7);
+}
+
+#[test]
+fn the_interval_between_the_markers_keeps_its_step_numbers_and_only_its_edits() {
+    let mut h = harness();
+    lab_with_two_edits(&mut h);
+    let whole = h.state().timing.snapshot(&h.state().circuit).unwrap();
+    assert_eq!(whole.first_step, 0);
+    assert_eq!(whole.rows[0].values.len(), 8);
+
+    // B before A makes no difference; both ends are included.
+    h.state_mut().timing.click_step(6);
+    h.state_mut().timing.click_step(4);
+    let snapshot = h
+        .state()
+        .timing
+        .snapshot_between_markers(&h.state().circuit)
+        .unwrap();
+    assert_eq!(snapshot.first_step, 4);
+    assert_eq!(snapshot.markers, [Some(6), Some(4)]);
+    for (row, all) in snapshot.rows.iter().zip(&whole.rows) {
+        assert_eq!(row.values, all.values[4..=6]);
+    }
+    assert_eq!(
+        snapshot.edits,
+        [
+            None,
+            Some("Added a wire from A into XOR 1 input 1".to_owned()),
+            None
+        ]
+    );
+    let (picture, g) = export::render(&snapshot);
+    assert_eq!(
+        g.key_lines,
+        [
+            "Wiring edits",
+            "E1  Step 5: Added a wire from A into XOR 1 input 1"
+        ],
+        "the cut at step 3 is outside the interval"
+    );
+    assert!(picture.pixels.contains(&0));
+
+    // An interval with no edit has no key at all.
+    h.state_mut().timing.click_step(6);
+    h.state_mut().timing.click_step(4);
+    h.state_mut().timing.click_step(1);
+    h.state_mut().timing.click_step(2);
+    let quiet = h
+        .state()
+        .timing
+        .snapshot_between_markers(&h.state().circuit)
+        .unwrap();
+    assert_eq!(quiet.first_step, 1);
+    assert!(export::render(&quiet).1.key_lines.is_empty());
+
+    // Both markers are needed.
+    h.get_by_label("Clear markers").click();
+    h.run();
+    h.state_mut().timing.click_step(3);
+    assert!(
+        h.state()
+            .timing
+            .snapshot_between_markers(&h.state().circuit)
+            .is_none()
+    );
+}
+
+#[test]
+fn export_a_b_asks_for_a_file_named_for_the_steps_and_writes_only_the_interval() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = LogicSimApp::open_file(dir.path().join("lab.json"));
+    let mut h = harness_with_file_dialog(app);
+    lab_with_two_edits(&mut h);
+
+    assert!(
+        h.get_by_label("Export A-B PNG\u{2026}")
+            .accesskit_node()
+            .is_disabled(),
+        "needs both markers"
+    );
+    h.state_mut().timing.click_step(3);
+    h.run();
+    assert!(
+        h.get_by_label("Export A-B PNG\u{2026}")
+            .accesskit_node()
+            .is_disabled()
+    );
+    h.state_mut().timing.click_step(6);
+    h.run();
+
+    h.get_by_label("Export A-B PNG\u{2026}").click();
+    h.run();
+    h.get(
+        By::new()
+            .role(egui::accesskit::Role::TextInput)
+            .value("lab-timing-steps-3-6.png"),
+    )
+    .set_text_value_accesskit("interval");
+    h.run();
+    h.get(
+        By::new()
+            .role(egui::accesskit::Role::Button)
+            .label_contains("Save"),
+    )
+    .click();
+    h.run();
+    assert_eq!(h.state().error(), None);
+
+    let (info, _) = decode(&dir.path().join("interval.png"));
+    let whole = h.state().timing.snapshot(&h.state().circuit).unwrap();
+    let (whole_picture, _) = export::render(&whole);
+    assert!(
+        info.width < whole_picture.width,
+        "{} columns fewer than the whole diagram",
+        whole.rows[0].values.len() - 4
+    );
 }
