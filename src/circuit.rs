@@ -1,6 +1,7 @@
 //! The circuit model and its simulation, independent of any drawing code.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use egui::Pos2;
 
@@ -32,6 +33,10 @@ pub enum ComponentKind {
     High,
     /// A constant 0.
     Low,
+    /// A copy of one of the circuit's chip definitions. Its pins are the
+    /// definition's switches and clocks (inputs) and lamps (outputs), under
+    /// the same names. Not in [`ComponentKind::ALL`]; see [`Circuit::add_chip`].
+    Chip,
 }
 
 impl ComponentKind {
@@ -69,13 +74,15 @@ impl ComponentKind {
             Self::Jk => "JK flip-flop",
             Self::High => "Constant 1",
             Self::Low => "Constant 0",
+            Self::Chip => "Chip",
         }
     }
 
-    /// How many inputs a new part of this kind has.
+    /// How many inputs a new part of this kind has. A chip has as many as
+    /// its definition says; see [`Component::input_count`].
     pub fn input_count(self) -> usize {
         match self {
-            Self::Switch | Self::Clock | Self::High | Self::Low => 0,
+            Self::Switch | Self::Clock | Self::High | Self::Low | Self::Chip => 0,
             Self::Lamp | Self::Not => 1,
             Self::And | Self::Or | Self::Xor | Self::Nand | Self::Nor | Self::Xnor => 2,
             Self::Dff => 3,
@@ -138,6 +145,8 @@ impl ComponentKind {
         }
     }
 
+    /// How many outputs a part of this kind has. A chip has as many as its
+    /// definition says; see [`Component::output_count`].
     pub fn output_count(self) -> usize {
         match self {
             Self::Lamp => 0,
@@ -155,6 +164,7 @@ impl ComponentKind {
             Self::High => true,
             Self::Low => false,
             Self::Dff | Self::Jk => unreachable!("flip-flops are updated by clock edges"),
+            Self::Chip => unreachable!("chips are evaluated by their own circuit"),
             Self::Lamp => inputs[0],
             Self::And => inputs.iter().all(|&i| i),
             Self::Or => inputs.iter().any(|&i| i),
@@ -211,6 +221,295 @@ pub struct EdgeSample {
     pub inputs: Vec<bool>,
 }
 
+/// A circuit packaged as a part. The definition is stored once in the
+/// [`Circuit`] and shared by every chip placed from it.
+///
+/// The chip's inputs are the switches and clocks of the circuit it was made
+/// from and its outputs are the lamps, each in order from the top of the
+/// canvas down, and the pins carry their names.
+#[derive(Debug)]
+pub struct ChipDef {
+    name: String,
+    /// The circuit as it was made, with every switch off and every flip-flop
+    /// cleared; each chip starts as a copy of it.
+    template: Circuit,
+    inputs: Vec<ComponentId>,
+    outputs: Vec<ComponentId>,
+}
+
+impl ChipDef {
+    /// A definition made from the parts of `inside`. Chips among them keep
+    /// the definitions they were placed from; `inside`'s own list of
+    /// definitions is not part of it.
+    fn build(name: &str, inside: &Circuit) -> Result<Self, ChipError> {
+        // Top to bottom, then left to right, like the pins will be drawn.
+        let pins = |wanted: fn(ComponentKind) -> bool| {
+            let mut found: Vec<&Component> = inside
+                .components
+                .iter()
+                .filter(|c| wanted(c.kind))
+                .collect();
+            found.sort_by(|a, b| {
+                a.pos
+                    .y
+                    .total_cmp(&b.pos.y)
+                    .then(a.pos.x.total_cmp(&b.pos.x))
+                    .then(a.id.cmp(&b.id))
+            });
+            found.into_iter().map(|c| c.id).collect::<Vec<_>>()
+        };
+        let inputs = pins(|k| k.is_source());
+        let outputs = pins(|k| k == ComponentKind::Lamp);
+        if inputs.is_empty() {
+            return Err(ChipError::NoInputs);
+        }
+        if outputs.is_empty() {
+            return Err(ChipError::NoOutputs);
+        }
+        let mut template = inside.clone();
+        template.chips.clear();
+        template.forbidden = None;
+        template.clear_state();
+        Ok(Self {
+            name: name.to_owned(),
+            template,
+            inputs,
+            outputs,
+        })
+    }
+
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// The circuit inside, with every part off.
+    pub fn template(&self) -> &Circuit {
+        &self.template
+    }
+
+    pub fn input_names(&self) -> Vec<&str> {
+        self.pin_names(&self.inputs)
+    }
+
+    /// The switch or clock behind each input pin, with the pin's name. These
+    /// stay the same when pins change places, so they say which pin is which.
+    pub fn input_parts(&self) -> Vec<(ComponentId, &str)> {
+        self.inputs
+            .iter()
+            .copied()
+            .zip(self.input_names())
+            .collect()
+    }
+
+    /// Like [`Self::input_parts`], for the lamp behind each output pin.
+    pub fn output_parts(&self) -> Vec<(ComponentId, &str)> {
+        self.outputs
+            .iter()
+            .copied()
+            .zip(self.output_names())
+            .collect()
+    }
+
+    pub fn output_names(&self) -> Vec<&str> {
+        self.pin_names(&self.outputs)
+    }
+
+    fn pin_names(&self, ids: &[ComponentId]) -> Vec<&str> {
+        ids.iter()
+            .filter_map(|&id| self.template.component(id))
+            .map(|c| c.label.as_str())
+            .collect()
+    }
+}
+
+/// The state of one chip placed on the canvas: its own copy of the
+/// definition's circuit, so each chip remembers its own flip-flop bits.
+#[derive(Clone, Debug)]
+struct ChipInstance {
+    def: Arc<ChipDef>,
+    circuit: Circuit,
+    /// The level of each output pin, as of the last time the chip settled.
+    outputs: Vec<bool>,
+}
+
+impl ChipInstance {
+    fn new(def: Arc<ChipDef>) -> Self {
+        Self {
+            circuit: def.template.clone(),
+            outputs: vec![false; def.outputs.len()],
+            def,
+        }
+    }
+
+    /// Feeds the chip's input pins into its circuit and lets the gates in it
+    /// settle. `None` if they don't; otherwise whether an output changed.
+    fn evaluate(&mut self, inputs: &[bool]) -> Option<bool> {
+        for (&id, &level) in self.def.inputs.iter().zip(inputs) {
+            if let Some(c) = self.circuit.component_mut(id) {
+                c.switch_on = level;
+            }
+        }
+        if !self.circuit.settle_gates() {
+            return None;
+        }
+        let outputs: Vec<bool> = self
+            .def
+            .outputs
+            .iter()
+            .map(|&id| self.circuit.component(id).is_some_and(|c| c.value))
+            .collect();
+        let changed = outputs != self.outputs;
+        self.outputs = outputs;
+        Some(changed)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChipError {
+    /// The name is empty.
+    Blank,
+    /// Another chip already has this name.
+    Taken,
+    /// A chip would end up inside itself, directly or through another chip
+    /// that has it inside.
+    Cycle,
+    /// Without a switch or a clock there is nothing to wire into.
+    NoInputs,
+    /// Without a lamp there is nothing to wire out of.
+    NoOutputs,
+}
+
+impl ChipError {
+    pub fn message(self) -> &'static str {
+        match self {
+            Self::Blank => "Give the chip a name.",
+            Self::Taken => "Another chip already has that name.",
+            Self::Cycle => {
+                "A chip can't go inside itself, not even through another chip that has it inside."
+            }
+            Self::NoInputs => {
+                "The circuit needs at least one switch or clock, which become the chip's inputs."
+            }
+            Self::NoOutputs => {
+                "The circuit needs at least one lamp, which becomes one of the chip's outputs."
+            }
+        }
+    }
+}
+
+/// One chip placed from a definition, as it is in the circuit that has it:
+/// on the canvas, or in a chip's definition.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChipCopy {
+    pub id: ComponentId,
+    pub label: String,
+}
+
+/// Where chips made from a definition are placed: on the canvas, or inside
+/// another chip's definition.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChipUse {
+    /// The chip whose definition holds the copies, or `None` for the canvas.
+    pub holder: Option<String>,
+    /// The copies there.
+    pub copies: Vec<ChipCopy>,
+    /// For a holder: whether it is itself placed anywhere. If not, taking it
+    /// out would free the chips inside it too.
+    pub holder_in_use: bool,
+}
+
+/// Which pin of a part, for telling wires apart. A chip's pins are named by
+/// the switch, clock or lamp inside that they are, because their numbers
+/// change when the chip is edited.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PinKey {
+    Index(usize),
+    Part(ComponentId),
+}
+
+/// A wire that reads the same after the pins of the chips it joins change places.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StableWire {
+    pub from: (ComponentId, PinKey),
+    pub to: (ComponentId, PinKey),
+}
+
+/// The bits held inside a chip: which of its gates and flip-flops are high,
+/// in the order of the parts in its definition, and the same for each chip
+/// inside it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ChipState {
+    pub high: Vec<bool>,
+    /// Chips inside, by the position of the part in the definition.
+    pub chips: Vec<(usize, ChipState)>,
+}
+
+/// Swaps `new` in for every chip in `components` that was placed from the
+/// definition of the same name. Wires stay on the pins they were on and go
+/// where the pin is gone. A chip keeps the bits it holds, as far as the
+/// parts inside it are still there. Returns whether any chip changed.
+fn swap_chips(components: &mut [Component], wires: &mut Vec<Wire>, new: &Arc<ChipDef>) -> bool {
+    let stale: Vec<(ComponentId, Arc<ChipDef>)> = components
+        .iter()
+        .filter_map(|c| {
+            let def = &c.chip.as_ref()?.def;
+            (def.name == new.name && !Arc::ptr_eq(def, new)).then(|| (c.id, def.clone()))
+        })
+        .collect();
+    if stale.is_empty() {
+        return false;
+    }
+    let moved = |from: &[ComponentId], to: &[ComponentId], at: usize| {
+        from.get(at).and_then(|id| to.iter().position(|t| t == id))
+    };
+    wires.retain_mut(|w| {
+        if let Some((_, old)) = stale.iter().find(|(id, _)| *id == w.to.component) {
+            match moved(&old.inputs, &new.inputs, w.to.index) {
+                Some(i) => w.to.index = i,
+                None => return false,
+            }
+        }
+        if let Some((_, old)) = stale.iter().find(|(id, _)| *id == w.from.component) {
+            match moved(&old.outputs, &new.outputs, w.from.index) {
+                Some(i) => w.from.index = i,
+                None => return false,
+            }
+        }
+        true
+    });
+    for c in components.iter_mut() {
+        if !stale.iter().any(|(id, _)| *id == c.id) {
+            continue;
+        }
+        let Some(before) = c.chip.take() else {
+            continue;
+        };
+        let mut instance = ChipInstance::new(new.clone());
+        copy_state(&before.circuit, &mut instance.circuit);
+        c.inputs = new.inputs.len();
+        c.chip = Some(Box::new(instance));
+    }
+    true
+}
+
+/// Carries the bits of `from` over to the parts of `to` that are still the
+/// same parts, chips inside included.
+fn copy_state(from: &Circuit, to: &mut Circuit) {
+    for part in &mut to.components {
+        let Some(was) = from.component(part.id).filter(|was| was.kind == part.kind) else {
+            continue;
+        };
+        part.switch_on = was.switch_on;
+        part.value = was.value;
+        part.clock_seen = was.clock_seen;
+        part.edges = was.edges;
+        part.last_edge = was.last_edge.clone();
+        if let (Some(now), Some(before)) = (part.chip.as_deref_mut(), was.chip.as_deref()) {
+            copy_state(&before.circuit, &mut now.circuit);
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Component {
     pub id: ComponentId,
@@ -232,9 +531,61 @@ pub struct Component {
     /// The inputs at the edge that last set the flip-flop's bit, until a reset
     /// clears it.
     last_edge: Option<EdgeSample>,
+    /// What a flip-flop takes at the clock edge being processed.
+    pending: Option<(bool, EdgeSample)>,
+    /// The circuit inside a chip.
+    chip: Option<Box<ChipInstance>>,
 }
 
 impl Component {
+    /// The definition this part was placed from, if it is a chip.
+    pub fn chip(&self) -> Option<&ChipDef> {
+        self.chip.as_deref().map(|c| &*c.def)
+    }
+
+    /// The circuit inside a chip, in its current state.
+    pub fn chip_circuit(&self) -> Option<&Circuit> {
+        self.chip.as_deref().map(|c| &c.circuit)
+    }
+
+    /// The definition this part was placed from, shared with the other chips
+    /// of the same kind.
+    pub fn chip_def(&self) -> Option<&Arc<ChipDef>> {
+        self.chip.as_deref().map(|c| &c.def)
+    }
+
+    /// For a chip's output pin, the lamp inside it that the pin is. The lamp
+    /// stays the same if the pin changes places, and is gone if the pin is.
+    pub fn output_anchor(&self, index: usize) -> Option<ComponentId> {
+        self.chip()?.outputs.get(index).copied()
+    }
+
+    /// Where the chip's output pin behind `anchor` is now, if it still is.
+    pub fn output_index_of(&self, anchor: ComponentId) -> Option<usize> {
+        self.chip()?.outputs.iter().position(|&id| id == anchor)
+    }
+
+    fn input_key(&self, index: usize) -> PinKey {
+        match self.chip().and_then(|d| d.inputs.get(index)) {
+            Some(&part) => PinKey::Part(part),
+            None => PinKey::Index(index),
+        }
+    }
+
+    fn output_key(&self, index: usize) -> PinKey {
+        match self.output_anchor(index) {
+            Some(part) => PinKey::Part(part),
+            None => PinKey::Index(index),
+        }
+    }
+
+    pub fn output_count(&self) -> usize {
+        match self.chip() {
+            Some(def) => def.outputs.len(),
+            None => self.kind.output_count(),
+        }
+    }
+
     /// The inputs a flip-flop sampled at the edge that last set its bit.
     pub fn last_edge(&self) -> Option<&EdgeSample> {
         self.last_edge.as_ref()
@@ -251,6 +602,9 @@ impl Component {
 
     /// The level on one of the part's output pins.
     pub fn output(&self, index: usize) -> bool {
+        if let Some(chip) = &self.chip {
+            return chip.outputs.get(index).copied().unwrap_or(false);
+        }
         self.value ^ (self.kind.is_flip_flop() && index == ComponentKind::DFF_QN)
     }
 }
@@ -273,6 +627,10 @@ pub enum ConnectError {
 pub struct Circuit {
     components: Vec<Component>,
     wires: Vec<Wire>,
+    chips: Vec<Arc<ChipDef>>,
+    /// While this circuit is the inside of a chip being edited, that chip's
+    /// name: the chip can't be placed in it.
+    forbidden: Option<String>,
     next_id: u64,
     stable: bool,
     revision: u64,
@@ -301,7 +659,19 @@ impl Circuit {
                     && a.switch_on == b.switch_on
                     && a.value == b.value
                     && a.last_edge == b.last_edge
+                    && match (&a.chip, &b.chip) {
+                        (None, None) => true,
+                        (Some(x), Some(y)) => {
+                            x.def.name == y.def.name && x.circuit.same_state(&y.circuit)
+                        }
+                        _ => false,
+                    }
             })
+    }
+
+    /// The chip definitions saved with this circuit, in the order they were made.
+    pub fn chips(&self) -> &[Arc<ChipDef>] {
+        &self.chips
     }
 
     pub fn components(&self) -> &[Component] {
@@ -310,6 +680,27 @@ impl Circuit {
 
     pub fn wires(&self) -> &[Wire] {
         &self.wires
+    }
+
+    /// `wire` of this circuit, with chip pins told apart by the part inside
+    /// that they are rather than by number.
+    pub fn stable_wire(&self, wire: &Wire) -> StableWire {
+        let key = |id: ComponentId, index: usize, output: bool| {
+            let pin = match self.component(id) {
+                Some(c) if output => c.output_key(index),
+                Some(c) => c.input_key(index),
+                None => PinKey::Index(index),
+            };
+            (id, pin)
+        };
+        StableWire {
+            from: key(wire.from.component, wire.from.index, true),
+            to: key(wire.to.component, wire.to.index, false),
+        }
+    }
+
+    pub fn stable_wires(&self) -> Vec<StableWire> {
+        self.wires.iter().map(|w| self.stable_wire(w)).collect()
     }
 
     pub fn component(&self, id: ComponentId) -> Option<&Component> {
@@ -359,24 +750,369 @@ impl Circuit {
         self.settle(false);
     }
 
+    /// Places a part. Chips come from [`Self::add_chip`] instead.
     pub fn add(&mut self, kind: ComponentKind, pos: Pos2) -> ComponentId {
+        assert!(kind != ComponentKind::Chip, "place chips with add_chip");
+        let label = self.next_label(kind);
+        let id = self.push_component(kind, pos, label, kind.input_count(), None);
+        self.rewired();
+        id
+    }
+
+    fn push_component(
+        &mut self,
+        kind: ComponentKind,
+        pos: Pos2,
+        label: String,
+        inputs: usize,
+        chip: Option<Box<ChipInstance>>,
+    ) -> ComponentId {
         let id = ComponentId(self.next_id);
         self.next_id += 1;
-        let label = self.next_label(kind);
         self.components.push(Component {
             id,
             kind,
             pos,
             label,
-            inputs: kind.input_count(),
+            inputs,
             switch_on: false,
             value: false,
             clock_seen: false,
             edges: 0,
             last_edge: None,
+            pending: None,
+            chip,
         });
-        self.rewired();
         id
+    }
+
+    /// Places a copy of chip definition number `chip` (see [`Self::chips`]),
+    /// or nothing if there is no such definition or [`Self::can_place_chip`]
+    /// says no. The copy starts cleared.
+    pub fn add_chip(&mut self, chip: usize, pos: Pos2) -> Option<ComponentId> {
+        if !self.can_place_chip(chip) {
+            return None;
+        }
+        let def = self.chips.get(chip)?.clone();
+        let taken = |label: &str| self.components.iter().any(|c| c.label == label);
+        let label = std::iter::once(def.name.clone())
+            .chain((2..).map(|n| format!("{} {n}", def.name)))
+            .find(|l| !taken(l))
+            .unwrap();
+        let inputs = def.inputs.len();
+        let instance = Box::new(ChipInstance::new(def));
+        let id = self.push_component(ComponentKind::Chip, pos, label, inputs, Some(instance));
+        self.rewired();
+        Some(id)
+    }
+
+    /// Whether a copy of chip definition number `chip` may go in this circuit.
+    /// Not if it is the chip this circuit is the inside of, or has that chip
+    /// inside it somewhere, since a chip can't contain itself.
+    pub fn can_place_chip(&self, chip: usize) -> bool {
+        let Some(def) = self.chips.get(chip) else {
+            return false;
+        };
+        match &self.forbidden {
+            Some(name) => def.name != *name && !def.template.mentions(name),
+            None => true,
+        }
+    }
+
+    /// Whether a chip called `name` is somewhere in this circuit, however deep.
+    fn mentions(&self, name: &str) -> bool {
+        self.components
+            .iter()
+            .filter_map(|c| c.chip())
+            .any(|d| d.name == name || d.template.mentions(name))
+    }
+
+    /// Saves the circuit on the canvas as a chip definition called `name`
+    /// (spaces at the ends are dropped) and returns its number. The canvas is
+    /// left as it is. Its switches and clocks become the chip's inputs and its
+    /// lamps the outputs, named as they are named here, so every pin is named
+    /// and no two share a name. Chips on the canvas become chips inside.
+    pub fn define_chip(&mut self, name: &str) -> Result<usize, ChipError> {
+        let canvas = self.clone();
+        self.add_chip_definition(name, &canvas)
+    }
+
+    /// Like [`Self::define_chip`], for the circuit `inside` instead of the
+    /// canvas. Only its parts and wires matter, not its own list of definitions.
+    pub fn add_chip_definition(
+        &mut self,
+        name: &str,
+        inside: &Circuit,
+    ) -> Result<usize, ChipError> {
+        let name = name.trim();
+        if name.is_empty() {
+            return Err(ChipError::Blank);
+        }
+        if self.chips.iter().any(|c| c.name == name) {
+            return Err(ChipError::Taken);
+        }
+        let def = ChipDef::build(name, inside)?;
+        self.chips.push(Arc::new(def));
+        self.bump_revision();
+        Ok(self.chips.len() - 1)
+    }
+
+    /// An empty circuit that knows the same chip definitions.
+    pub fn empty_with_chips(&self) -> Circuit {
+        Circuit {
+            chips: self.chips.clone(),
+            ..Circuit::new()
+        }
+    }
+
+    /// The circuit inside chip definition `index`, as a circuit of its own to
+    /// edit, or `None` if there is no such definition. Chips can be placed in
+    /// it, except that one itself. Feed the result back with
+    /// [`Self::redefine_chip`].
+    pub fn chip_workbench(&self, index: usize) -> Option<Circuit> {
+        self.chips.get(index).map(|d| self.workbench_of(d))
+    }
+
+    /// Like [`Self::chip_workbench`], for the definition the chip `id` on the
+    /// canvas was placed from.
+    pub fn chip_workbench_of(&self, id: ComponentId) -> Option<Circuit> {
+        let def = self.component(id)?.chip.as_ref()?.def.clone();
+        Some(self.workbench_of(&def))
+    }
+
+    fn workbench_of(&self, def: &ChipDef) -> Circuit {
+        let mut inside = def.template.clone();
+        inside.chips = self.chips.clone();
+        inside.forbidden = Some(def.name.clone());
+        inside
+    }
+
+    /// Everywhere chips made from the definition called `name` are placed: on
+    /// the canvas first, then inside each other definition that holds some.
+    /// Empty if nothing uses it, or if there is no such definition.
+    pub fn chip_uses(&self, name: &str) -> Vec<ChipUse> {
+        let copies_in = |circuit: &Circuit| -> Vec<ChipCopy> {
+            circuit
+                .components
+                .iter()
+                .filter(|c| c.chip().is_some_and(|d| d.name == name))
+                .map(|c| ChipCopy {
+                    id: c.id,
+                    label: c.label.clone(),
+                })
+                .collect()
+        };
+        let mut uses = Vec::new();
+        let on_canvas = copies_in(self);
+        if !on_canvas.is_empty() {
+            uses.push(ChipUse {
+                holder: None,
+                copies: on_canvas,
+                holder_in_use: true,
+            });
+        }
+        for def in self.chips.iter().filter(|d| d.name != name) {
+            let copies = copies_in(&def.template);
+            if !copies.is_empty() {
+                uses.push(ChipUse {
+                    holder: Some(def.name.clone()),
+                    copies,
+                    holder_in_use: self.is_placed(&def.name),
+                });
+            }
+        }
+        uses
+    }
+
+    /// Whether the definition called `name` is used on the canvas, or inside a
+    /// definition that is used.
+    fn is_placed(&self, name: &str) -> bool {
+        self.chip_uses(name)
+            .iter()
+            .any(|u| u.holder.is_none() || u.holder_in_use)
+    }
+
+    /// Takes the definition called `name` out of the project, if nothing
+    /// uses it. If something does, nothing changes and the places are returned.
+    /// Whether or not there is such a definition, `Ok` means it is not there now.
+    pub fn remove_chip_definition(&mut self, name: &str) -> Result<(), Vec<ChipUse>> {
+        let uses = self.chip_uses(name);
+        if !uses.is_empty() {
+            return Err(uses);
+        }
+        let before = self.chips.len();
+        self.chips.retain(|d| d.name != name);
+        if self.chips.len() != before {
+            self.bump_revision();
+        }
+        Ok(())
+    }
+
+    /// Replaces the definition called `name` with the circuit `inside` (as
+    /// edited from [`Self::chip_workbench`]), in every chip placed from it,
+    /// in this circuit and inside other chips. Wires into and out of the
+    /// chips stay on the pins they were on, wherever those pins have moved
+    /// to, and are dropped only where the switch, clock or lamp behind the
+    /// pin is gone. Flip-flops inside keep their bits. Returns whether
+    /// anything changed; if `inside` can't be that chip, nothing does.
+    pub fn redefine_chip(&mut self, name: &str, inside: &Circuit) -> Result<bool, ChipError> {
+        let Some(old) = self.chips.iter().find(|d| d.name == name).cloned() else {
+            return Ok(false);
+        };
+        if inside.mentions(name) {
+            return Err(ChipError::Cycle);
+        }
+        let new = Arc::new(ChipDef::build(name, inside)?);
+        let same_layout = old.template.components.len() == new.template.components.len()
+            && old
+                .template
+                .components
+                .iter()
+                .zip(&new.template.components)
+                .all(|(a, b)| a.pos == b.pos);
+        if old.inputs == new.inputs
+            && old.outputs == new.outputs
+            && same_layout
+            && old.template.same_state(&new.template)
+        {
+            return Ok(false);
+        }
+        self.replace_def(new);
+        self.rewired();
+        Ok(true)
+    }
+
+    /// Makes every chip definition in `current` the one this circuit uses,
+    /// in the chips here and inside other chips. For a circuit that was put
+    /// back to an earlier state by undo, which shouldn't bring back old
+    /// versions of chips edited since. Returns whether anything changed.
+    pub fn use_definitions_of(&mut self, current: &Circuit) -> bool {
+        let mut changed = false;
+        for def in &current.chips {
+            changed |= self.replace_def(def.clone());
+        }
+        if changed {
+            self.rewired();
+        }
+        changed
+    }
+
+    /// Swaps `new` in for the definition of the same name wherever it is used
+    /// here: in the list of definitions, in chips on the canvas, and, by
+    /// rebuilding them, in definitions that have it inside. Settling is up to
+    /// the caller.
+    fn replace_def(&mut self, new: Arc<ChipDef>) -> bool {
+        let mut changed = false;
+        if let Some(slot) = self.chips.iter_mut().find(|d| d.name == new.name)
+            && !Arc::ptr_eq(slot, &new)
+        {
+            *slot = new.clone();
+            changed = true;
+        }
+        changed |= swap_chips(&mut self.components, &mut self.wires, &new);
+        for i in 0..self.chips.len() {
+            let def = self.chips[i].clone();
+            if def.name == new.name {
+                continue;
+            }
+            let mut template = def.template.clone();
+            if swap_chips(&mut template.components, &mut template.wires, &new) {
+                template.settle(false);
+                let rebuilt = Arc::new(ChipDef {
+                    name: def.name.clone(),
+                    template,
+                    inputs: def.inputs.clone(),
+                    outputs: def.outputs.clone(),
+                });
+                changed |= self.replace_def(rebuilt);
+            }
+        }
+        changed
+    }
+
+    /// Everything off and every flip-flop cleared, chips inside included.
+    fn clear_state(&mut self) {
+        for c in &mut self.components {
+            c.switch_on = false;
+            c.value = false;
+            c.clock_seen = false;
+            c.edges = 0;
+            c.last_edge = None;
+            c.pending = None;
+            if let Some(chip) = c.chip.as_deref_mut() {
+                *chip = ChipInstance::new(chip.def.clone());
+            }
+        }
+        self.settle(false);
+    }
+
+    /// Turns the whole canvas into a chip, as [`Self::define_chip`] does, and
+    /// puts one copy of it where the circuit was.
+    pub fn replace_with_chip(&mut self, name: &str) -> Result<ComponentId, ChipError> {
+        let index = self.define_chip(name)?;
+        let at = self
+            .components
+            .iter()
+            .fold(Pos2::new(f32::MAX, f32::MAX), |min, c| {
+                Pos2::new(min.x.min(c.pos.x), min.y.min(c.pos.y))
+            });
+        self.components.clear();
+        self.wires.clear();
+        Ok(self.add_chip(index, at).expect("the chip was just defined"))
+    }
+
+    /// The bits a chip holds, so that [`Self::restore_chip_state`] can bring
+    /// them back.
+    pub fn chip_state(&self, id: ComponentId) -> ChipState {
+        self.component(id)
+            .and_then(|c| c.chip_circuit())
+            .map(Circuit::bits)
+            .unwrap_or_default()
+    }
+
+    fn bits(&self) -> ChipState {
+        ChipState {
+            high: self
+                .components
+                .iter()
+                .map(|c| c.kind.is_gate() && c.kind != ComponentKind::Chip && c.value)
+                .collect(),
+            chips: self
+                .components
+                .iter()
+                .enumerate()
+                .filter_map(|(i, c)| Some((i, c.chip_circuit()?.bits())))
+                .collect(),
+        }
+    }
+
+    /// Sets the bits inside a chip from [`Self::chip_state`]. Settling is up to
+    /// the caller, as for [`Self::restore_outputs`].
+    pub fn restore_chip_state(&mut self, id: ComponentId, state: &ChipState) {
+        if let Some(inner) = self
+            .component_mut(id)
+            .and_then(|c| c.chip.as_deref_mut())
+            .map(|chip| &mut chip.circuit)
+        {
+            inner.restore_bits(state);
+        }
+    }
+
+    fn restore_bits(&mut self, state: &ChipState) {
+        for (c, &value) in self.components.iter_mut().zip(&state.high) {
+            if c.kind.is_gate() && c.kind != ComponentKind::Chip {
+                c.value = value;
+            }
+        }
+        for (index, nested) in &state.chips {
+            if let Some(chip) = self
+                .components
+                .get_mut(*index)
+                .and_then(|c| c.chip.as_deref_mut())
+            {
+                chip.circuit.restore_bits(nested);
+            }
+        }
     }
 
     /// Switches are named A, B, C, … and lamps Y1, Y2, …, like on a lab sheet.
@@ -463,6 +1199,9 @@ impl Circuit {
         let Some(c) = self.component_mut(id) else {
             return;
         };
+        if c.kind == ComponentKind::Chip {
+            return;
+        }
         let range = c.kind.input_range();
         let count = count.clamp(*range.start(), *range.end());
         if c.inputs == count {
@@ -493,7 +1232,7 @@ impl Circuit {
         };
         match pin {
             Pin::Input(p) => p.index < c.input_count(),
-            Pin::Output(p) => p.index < c.kind.output_count(),
+            Pin::Output(p) => p.index < c.output_count(),
         }
     }
 
@@ -580,6 +1319,7 @@ impl Circuit {
         for (id, value) in outputs {
             if let Some(c) = self.component_mut(id)
                 && c.kind.is_gate()
+                && c.kind != ComponentKind::Chip
             {
                 c.value = value;
             }
@@ -611,105 +1351,165 @@ impl Circuit {
     /// settles (a NOT gate feeding itself) stops after a bounded number of
     /// passes and marks the circuit unstable.
     fn settle(&mut self, edges: bool) {
+        let max_passes = 2 * self.part_count() + 8;
+        self.stable = false;
+        for _ in 0..max_passes {
+            if !self.settle_gates() {
+                return;
+            }
+            if !self.sample_edges(edges) {
+                self.stable = true;
+                return;
+            }
+            self.apply_edges();
+        }
+    }
+
+    /// Parts on the canvas plus the parts inside its chips.
+    fn part_count(&self) -> usize {
+        self.components
+            .iter()
+            .map(|c| 1 + c.chip.as_ref().map_or(0, |chip| chip.circuit.part_count()))
+            .sum()
+    }
+
+    fn drivers(&self) -> Drivers {
         let index: HashMap<ComponentId, usize> = self
             .components
             .iter()
             .enumerate()
             .map(|(i, c)| (c.id, i))
             .collect();
-        let drivers: HashMap<InputPin, (usize, usize)> = self
-            .wires
+        self.wires
             .iter()
             .map(|w| (w.to, (index[&w.from.component], w.from.index)))
-            .collect();
-        let input = |components: &[Component], c: &Component, index: usize| {
-            let pin = InputPin {
-                component: c.id,
-                index,
-            };
-            drivers
-                .get(&pin)
-                .is_some_and(|&(d, output)| components[d].output(output))
-        };
+            .collect()
+    }
 
-        let max_passes = 2 * self.components.len() + 8;
-        self.stable = false;
-        for _ in 0..max_passes {
-            if !self.settle_gates(&input) {
-                return;
-            }
-            let mut triggered = Vec::new();
-            for i in 0..self.components.len() {
-                let c = &self.components[i];
-                if !c.kind.is_flip_flop() {
-                    continue;
+    /// Step 2 of [`Self::settle`], first half: notes where each clock is and
+    /// lines up the flip-flops (in chips too) that a rising edge triggers,
+    /// all from the same settled state. False if there are none.
+    fn sample_edges(&mut self, edges: bool) -> bool {
+        let drivers = self.drivers();
+        let mut any = false;
+        for i in 0..self.components.len() {
+            let c = &self.components[i];
+            if c.kind == ComponentKind::Chip {
+                if let Some(chip) = self.components[i].chip.as_deref_mut() {
+                    any |= chip.circuit.sample_edges(edges);
                 }
-                let clock = input(&self.components, c, c.kind.clock_input());
-                let reset = input(&self.components, c, c.kind.reset_input());
-                if edges && clock && !c.clock_seen && !reset {
-                    let level = |index| input(&self.components, c, index);
-                    let next = match c.kind {
-                        ComponentKind::Jk => {
-                            match (level(ComponentKind::JK_J), level(ComponentKind::JK_K)) {
-                                (false, false) => c.value,
-                                (true, false) => true,
-                                (false, true) => false,
-                                (true, true) => !c.value,
-                            }
+                continue;
+            }
+            if !c.kind.is_flip_flop() {
+                continue;
+            }
+            let input = |index| read(&drivers, &self.components, c.id, index);
+            let clock = input(c.kind.clock_input());
+            let reset = input(c.kind.reset_input());
+            if edges && clock && !c.clock_seen && !reset {
+                let next = match c.kind {
+                    ComponentKind::Jk => {
+                        match (input(ComponentKind::JK_J), input(ComponentKind::JK_K)) {
+                            (false, false) => c.value,
+                            (true, false) => true,
+                            (false, true) => false,
+                            (true, true) => !c.value,
                         }
-                        _ => level(ComponentKind::DFF_D),
-                    };
-                    let sample = (0..c.input_count()).map(level).collect();
-                    triggered.push((i, next, sample));
-                }
-                self.components[i].clock_seen = clock;
+                    }
+                    _ => input(ComponentKind::DFF_D),
+                };
+                let sample = (0..c.input_count()).map(input).collect();
+                let serial = c.edges + 1;
+                self.components[i].pending = Some((
+                    next,
+                    EdgeSample {
+                        serial,
+                        inputs: sample,
+                    },
+                ));
+                any = true;
             }
-            if triggered.is_empty() {
-                self.stable = true;
-                return;
-            }
-            for (i, next, inputs) in triggered {
-                let c = &mut self.components[i];
+            self.components[i].clock_seen = clock;
+        }
+        any
+    }
+
+    /// Second half: every flip-flop that was lined up changes at once.
+    fn apply_edges(&mut self) {
+        for c in &mut self.components {
+            if let Some((next, sample)) = c.pending.take() {
                 c.value = next;
-                c.edges += 1;
-                c.last_edge = Some(EdgeSample {
-                    serial: c.edges,
-                    inputs,
-                });
+                c.edges = sample.serial;
+                c.last_edge = Some(sample);
+            }
+            if let Some(chip) = c.chip.as_deref_mut() {
+                chip.circuit.apply_edges();
             }
         }
     }
 
     /// Step 1 of [`Self::settle`]. False if it didn't settle.
-    fn settle_gates(&mut self, input: &impl Fn(&[Component], &Component, usize) -> bool) -> bool {
-        let max_passes = 2 * self.components.len() + 8;
-        let mut inputs = Vec::with_capacity(2);
+    fn settle_gates(&mut self) -> bool {
+        let drivers = self.drivers();
+        let max_passes = 2 * self.part_count() + 8;
         for _ in 0..max_passes {
-            let mut changed = false;
-            for i in 0..self.components.len() {
-                let c = &self.components[i];
-                if c.kind.is_flip_flop() {
-                    if c.value && input(&self.components, c, c.kind.reset_input()) {
-                        self.components[i].value = false;
-                        self.components[i].last_edge = None;
-                        changed = true;
-                    }
-                    continue;
-                }
-                inputs.clear();
-                inputs.extend((0..c.input_count()).map(|index| input(&self.components, c, index)));
-                let value = c.kind.evaluate(&inputs, c.switch_on);
-                if value != c.value {
-                    self.components[i].value = value;
-                    changed = true;
-                }
-            }
-            if !changed {
-                return true;
+            match self.gate_pass(&drivers) {
+                Some(false) => return true,
+                Some(true) => {}
+                None => return false,
             }
         }
         false
     }
+
+    /// Updates every part once, in order. Whether anything changed, or `None`
+    /// if the circuit inside a chip didn't settle.
+    fn gate_pass(&mut self, drivers: &Drivers) -> Option<bool> {
+        let mut changed = false;
+        let mut inputs = Vec::with_capacity(2);
+        for i in 0..self.components.len() {
+            let c = &self.components[i];
+            let id = c.id;
+            if c.kind.is_flip_flop() {
+                if c.value && read(drivers, &self.components, id, c.kind.reset_input()) {
+                    self.components[i].value = false;
+                    self.components[i].last_edge = None;
+                    changed = true;
+                }
+                continue;
+            }
+            inputs.clear();
+            inputs.extend(
+                (0..c.input_count()).map(|index| read(drivers, &self.components, id, index)),
+            );
+            if c.kind == ComponentKind::Chip {
+                if let Some(chip) = self.components[i].chip.as_deref_mut() {
+                    changed |= chip.evaluate(&inputs)?;
+                }
+                continue;
+            }
+            let value = c.kind.evaluate(&inputs, c.switch_on);
+            if value != c.value {
+                self.components[i].value = value;
+                changed = true;
+            }
+        }
+        Some(changed)
+    }
+}
+
+/// For each input pin with a wire, the index of the part driving it and which
+/// of its outputs.
+type Drivers = HashMap<InputPin, (usize, usize)>;
+
+/// The level on an input pin of part `id`; an unwired pin reads 0.
+fn read(drivers: &Drivers, components: &[Component], id: ComponentId, index: usize) -> bool {
+    drivers
+        .get(&InputPin {
+            component: id,
+            index,
+        })
+        .is_some_and(|&(d, output)| components[d].output(output))
 }
 
 #[cfg(test)]
@@ -1667,5 +2467,674 @@ mod tests {
             q_after_each_rise.push(c.component(ff).unwrap().value());
         }
         assert_eq!(q_after_each_rise, [true, false, true, false]);
+    }
+
+    /// A, B on the left; XOR (S) and AND (C) on the right, in that order.
+    fn half_adder() -> Circuit {
+        let mut c = Circuit::new();
+        let a = c.add(ComponentKind::Switch, Pos2::new(0.0, 0.0));
+        let b = c.add(ComponentKind::Switch, Pos2::new(0.0, 100.0));
+        let xor = c.add(ComponentKind::Xor, Pos2::new(100.0, 0.0));
+        let and = c.add(ComponentKind::And, Pos2::new(100.0, 100.0));
+        let s = c.add(ComponentKind::Lamp, Pos2::new(200.0, 0.0));
+        let carry = c.add(ComponentKind::Lamp, Pos2::new(200.0, 100.0));
+        c.set_label(s, "S");
+        c.set_label(carry, "C");
+        for gate in [xor, and] {
+            c.connect(output(a), input(gate, 0)).unwrap();
+            c.connect(output(b), input(gate, 1)).unwrap();
+        }
+        c.connect(output(xor), input(s, 0)).unwrap();
+        c.connect(output(and), input(carry, 0)).unwrap();
+        c
+    }
+
+    fn pin_out(component: ComponentId, index: usize) -> Pin {
+        Pin::Output(OutputPin { component, index })
+    }
+
+    #[test]
+    fn a_chip_has_the_names_of_the_switches_and_lamps_as_pins() {
+        let mut c = half_adder();
+        let index = c.define_chip("Half Adder").unwrap();
+        let def = &c.chips()[index];
+        assert_eq!(def.name(), "Half Adder");
+        assert_eq!(def.input_names(), ["A", "B"]);
+        assert_eq!(def.output_names(), ["S", "C"]);
+
+        let chip = c.add_chip(index, Pos2::ZERO).unwrap();
+        let part = c.component(chip).unwrap();
+        assert_eq!((part.input_count(), part.output_count()), (2, 2));
+        assert_eq!(part.label, "Half Adder");
+        let second = c.add_chip(index, Pos2::ZERO).unwrap();
+        assert_eq!(c.component(second).unwrap().label, "Half Adder 2");
+    }
+
+    #[test]
+    fn two_half_adders_wired_together_make_a_full_adder() {
+        let mut c = half_adder();
+        let index = c.define_chip("Half Adder").unwrap();
+        let mut full = Circuit::new();
+        full.chips = c.chips.clone();
+        let a = full.add(ComponentKind::Switch, Pos2::ZERO);
+        let b = full.add(ComponentKind::Switch, Pos2::ZERO);
+        let cin = full.add(ComponentKind::Switch, Pos2::ZERO);
+        let first = full.add_chip(index, Pos2::ZERO).unwrap();
+        let second = full.add_chip(index, Pos2::ZERO).unwrap();
+        let or = full.add(ComponentKind::Or, Pos2::ZERO);
+        let sum = full.add(ComponentKind::Lamp, Pos2::ZERO);
+        let carry = full.add(ComponentKind::Lamp, Pos2::ZERO);
+        full.connect(output(a), input(first, 0)).unwrap();
+        full.connect(output(b), input(first, 1)).unwrap();
+        full.connect(pin_out(first, 0), input(second, 0)).unwrap();
+        full.connect(output(cin), input(second, 1)).unwrap();
+        full.connect(pin_out(first, 1), input(or, 0)).unwrap();
+        full.connect(pin_out(second, 1), input(or, 1)).unwrap();
+        full.connect(pin_out(second, 0), input(sum, 0)).unwrap();
+        full.connect(output(or), input(carry, 0)).unwrap();
+
+        for n in 0..8u8 {
+            let bits = [n & 1 != 0, n & 2 != 0, n & 4 != 0];
+            for (switch, bit) in [a, b, cin].into_iter().zip(bits) {
+                set(&mut full, switch, bit);
+            }
+            let total = bits.iter().filter(|&&b| b).count();
+            assert_eq!(lit(&full, sum), total % 2 == 1, "sum for {bits:?}");
+            assert_eq!(lit(&full, carry), total >= 2, "carry for {bits:?}");
+        }
+    }
+
+    #[test]
+    fn a_chip_refuses_circuits_it_cannot_be_made_from() {
+        let mut c = Circuit::new();
+        assert_eq!(c.define_chip("X"), Err(ChipError::NoInputs));
+        c.add(ComponentKind::Switch, Pos2::ZERO);
+        assert_eq!(c.define_chip("X"), Err(ChipError::NoOutputs));
+        c.add(ComponentKind::Lamp, Pos2::ZERO);
+        assert_eq!(c.define_chip("  "), Err(ChipError::Blank));
+        assert!(c.define_chip("X").is_ok());
+        assert_eq!(c.define_chip("X"), Err(ChipError::Taken));
+        let chip = c.add_chip(0, Pos2::ZERO).unwrap();
+        c.remove(c.components()[0].id);
+        assert!(c.component(chip).is_some());
+        let mut with_chip = Circuit::new();
+        with_chip.chips = c.chips.clone();
+        with_chip.add_chip(0, Pos2::ZERO).unwrap();
+        with_chip.add(ComponentKind::Switch, Pos2::ZERO);
+        with_chip.add(ComponentKind::Lamp, Pos2::ZERO);
+        assert!(with_chip.define_chip("Y").is_ok(), "chips can hold chips");
+    }
+
+    /// CLK and D in, Q out: one D flip-flop.
+    fn one_bit_register() -> Circuit {
+        let mut c = Circuit::new();
+        let d = c.add(ComponentKind::Switch, Pos2::new(0.0, 0.0));
+        let clk = c.add(ComponentKind::Clock, Pos2::new(0.0, 100.0));
+        let ff = c.add(ComponentKind::Dff, Pos2::new(100.0, 0.0));
+        let q = c.add(ComponentKind::Lamp, Pos2::new(200.0, 0.0));
+        c.set_label(d, "D");
+        c.set_label(q, "Q");
+        c.connect(output(d), input(ff, ComponentKind::DFF_D))
+            .unwrap();
+        c.connect(output(clk), input(ff, ComponentKind::DFF_CLK))
+            .unwrap();
+        c.connect(output(ff), input(q, 0)).unwrap();
+        c
+    }
+
+    #[test]
+    fn chips_with_flip_flops_sample_together_on_a_shared_clock() {
+        let mut c = one_bit_register();
+        let index = c.define_chip("Bit").unwrap();
+        assert_eq!(c.chips()[index].input_names(), ["D", "CLK"]);
+
+        let mut c = Circuit::new();
+        c.chips = {
+            let mut def = one_bit_register();
+            def.define_chip("Bit").unwrap();
+            def.chips
+        };
+        let d = c.add(ComponentKind::Switch, Pos2::ZERO);
+        let clk = c.add(ComponentKind::Clock, Pos2::ZERO);
+        // Placed back to front, so evaluation order can't be what makes it work.
+        let second = c.add_chip(0, Pos2::ZERO).unwrap();
+        let first = c.add_chip(0, Pos2::ZERO).unwrap();
+        c.connect(output(d), input(first, 0)).unwrap();
+        c.connect(pin_out(first, 0), input(second, 0)).unwrap();
+        for chip in [first, second] {
+            c.connect(output(clk), input(chip, 1)).unwrap();
+        }
+        let q = |c: &Circuit, chip| {
+            c.output_value(OutputPin {
+                component: chip,
+                index: 0,
+            })
+        };
+
+        set(&mut c, d, true);
+        assert_eq!((q(&c, first), q(&c, second)), (false, false), "no edge yet");
+        c.step_clock(clk);
+        assert_eq!((q(&c, first), q(&c, second)), (true, false));
+        c.step_clock(clk);
+        c.step_clock(clk);
+        assert_eq!((q(&c, first), q(&c, second)), (true, true));
+        set(&mut c, d, false);
+        c.step_clock(clk);
+        c.step_clock(clk);
+        assert_eq!((q(&c, first), q(&c, second)), (false, true));
+    }
+
+    #[test]
+    fn wiring_a_chip_never_counts_as_a_clock_edge() {
+        let mut c = Circuit::new();
+        c.chips = {
+            let mut def = one_bit_register();
+            def.define_chip("Bit").unwrap();
+            def.chips
+        };
+        let d = c.add(ComponentKind::Switch, Pos2::ZERO);
+        let clk = c.add(ComponentKind::Clock, Pos2::ZERO);
+        let chip = c.add_chip(0, Pos2::ZERO).unwrap();
+        set(&mut c, d, true);
+        c.step_clock(clk);
+        c.connect(output(d), input(chip, 0)).unwrap();
+        c.connect(output(clk), input(chip, 1)).unwrap();
+        assert!(!c.output_value(OutputPin {
+            component: chip,
+            index: 0
+        }));
+    }
+
+    #[test]
+    fn turning_the_canvas_into_a_chip_leaves_one_chip_where_it_was() {
+        let mut c = half_adder();
+        let chip = c.replace_with_chip("Half Adder").unwrap();
+        assert_eq!(c.components().len(), 1);
+        assert!(c.wires().is_empty());
+        assert_eq!(c.component(chip).unwrap().pos, Pos2::ZERO);
+        assert_eq!(c.chips().len(), 1);
+    }
+
+    /// One chip made from the half adder, with a lamp on each of its outputs.
+    fn half_adder_chip_with_lamps() -> (Circuit, ComponentId, ComponentId, ComponentId, ComponentId)
+    {
+        let mut outer = Circuit::new();
+        outer.chips = {
+            let mut def = half_adder();
+            def.define_chip("Half Adder").unwrap();
+            def.chips
+        };
+        let a = outer.add(ComponentKind::Switch, Pos2::ZERO);
+        let chip = outer.add_chip(0, Pos2::ZERO).unwrap();
+        let s_lamp = outer.add(ComponentKind::Lamp, Pos2::ZERO);
+        let c_lamp = outer.add(ComponentKind::Lamp, Pos2::ZERO);
+        outer.connect(output(a), input(chip, 0)).unwrap();
+        outer.connect(output(a), input(chip, 1)).unwrap();
+        outer.connect(pin_out(chip, 0), input(s_lamp, 0)).unwrap();
+        outer.connect(pin_out(chip, 1), input(c_lamp, 0)).unwrap();
+        (outer, a, chip, s_lamp, c_lamp)
+    }
+
+    fn part(c: &Circuit, label: &str) -> ComponentId {
+        c.components().iter().find(|p| p.label == label).unwrap().id
+    }
+
+    #[test]
+    fn editing_a_chip_changes_every_copy_and_keeps_wires_on_their_pins() {
+        let (mut outer, a, chip, s_lamp, c_lamp) = half_adder_chip_with_lamps();
+        let second = outer.add_chip(0, Pos2::ZERO).unwrap();
+        outer.connect(output(a), input(second, 0)).unwrap();
+        outer.connect(output(a), input(second, 1)).unwrap();
+        let wires = outer.wires().to_vec();
+
+        // Swap the sum and carry lamps, so the pins change places, and make
+        // the carry an OR instead of an AND.
+        let mut inside = outer.chip_workbench(0).unwrap();
+        let (s, carry) = (part(&inside, "S"), part(&inside, "C"));
+        inside.move_to(s, Pos2::new(200.0, 100.0));
+        inside.move_to(carry, Pos2::new(200.0, 0.0));
+        let and = inside
+            .components()
+            .iter()
+            .find(|c| c.kind == ComponentKind::And)
+            .unwrap()
+            .id;
+        inside.remove(and);
+        let or = inside.add(ComponentKind::Or, Pos2::new(100.0, 100.0));
+        let (sw_a, sw_b) = (part(&inside, "A"), part(&inside, "B"));
+        inside.connect(output(sw_a), input(or, 0)).unwrap();
+        inside.connect(output(sw_b), input(or, 1)).unwrap();
+        inside.connect(output(or), input(carry, 0)).unwrap();
+
+        assert_eq!(outer.redefine_chip("Half Adder", &inside), Ok(true));
+        assert_eq!(outer.chips()[0].output_names(), ["C", "S"]);
+        // Each wire stayed on the same named pin, which is now the other index.
+        let from_pin = |w: &Wire| (w.from.component, w.from.index);
+        let moved: Vec<_> = outer
+            .wires()
+            .iter()
+            .filter(|w| w.to.component == s_lamp || w.to.component == c_lamp)
+            .map(|w| (w.to.component, from_pin(w)))
+            .collect();
+        assert!(moved.contains(&(s_lamp, (chip, 1))), "{moved:?}");
+        assert!(moved.contains(&(c_lamp, (chip, 0))), "{moved:?}");
+        assert_eq!(outer.wires().len(), wires.len());
+
+        // The new behaviour shows in both copies: A = B = 1 gives sum 0, carry 1.
+        set(&mut outer, a, true);
+        assert!(lit(&outer, c_lamp) && !lit(&outer, s_lamp));
+        assert!(outer.output_value(OutputPin {
+            component: second,
+            index: 0
+        }));
+        // And the copies still share one definition.
+        assert_eq!(outer.chips().len(), 1);
+        assert!(std::ptr::eq(
+            outer.component(chip).unwrap().chip().unwrap(),
+            outer.component(second).unwrap().chip().unwrap()
+        ));
+    }
+
+    #[test]
+    fn deleting_a_pin_inside_drops_only_its_wires() {
+        let (mut outer, a, chip, s_lamp, c_lamp) = half_adder_chip_with_lamps();
+        let mut inside = outer.chip_workbench(0).unwrap();
+        inside.remove(part(&inside, "C"));
+        assert_eq!(outer.redefine_chip("Half Adder", &inside), Ok(true));
+        assert_eq!(outer.chips()[0].output_names(), ["S"]);
+        assert!(
+            outer
+                .wire_into(InputPin {
+                    component: c_lamp,
+                    index: 0
+                })
+                .is_none()
+        );
+        assert!(
+            outer
+                .wire_into(InputPin {
+                    component: s_lamp,
+                    index: 0
+                })
+                .is_some()
+        );
+        assert_eq!(outer.component(chip).unwrap().output_count(), 1);
+        set(&mut outer, a, true);
+        assert!(!lit(&outer, s_lamp), "A = B = 1 still adds to sum 0");
+    }
+
+    #[test]
+    fn a_circuit_that_cannot_be_a_chip_leaves_the_copies_alone() {
+        let (mut outer, _, chip, _, _) = half_adder_chip_with_lamps();
+        let mut inside = outer.chip_workbench(0).unwrap();
+        inside.remove(part(&inside, "S"));
+        inside.remove(part(&inside, "C"));
+        let revision = outer.revision();
+        assert_eq!(
+            outer.redefine_chip("Half Adder", &inside),
+            Err(ChipError::NoOutputs)
+        );
+        assert_eq!(outer.revision(), revision);
+        assert_eq!(outer.component(chip).unwrap().output_count(), 2);
+    }
+
+    #[test]
+    fn flipping_a_switch_inside_or_changing_nothing_is_not_an_edit() {
+        let (mut outer, _, _, _, _) = half_adder_chip_with_lamps();
+        let mut inside = outer.chip_workbench(0).unwrap();
+        let revision = outer.revision();
+        assert_eq!(outer.redefine_chip("Half Adder", &inside), Ok(false));
+        let a = part(&inside, "A");
+        inside.set_switch(a, true);
+        assert_eq!(outer.redefine_chip("Half Adder", &inside), Ok(false));
+        assert_eq!(outer.revision(), revision);
+    }
+
+    #[test]
+    fn flip_flops_keep_their_bits_when_a_chip_is_edited() {
+        let mut outer = Circuit::new();
+        outer.chips = {
+            let mut def = one_bit_register();
+            def.define_chip("Bit").unwrap();
+            def.chips
+        };
+        let d = outer.add(ComponentKind::Switch, Pos2::ZERO);
+        let clk = outer.add(ComponentKind::Clock, Pos2::ZERO);
+        let chip = outer.add_chip(0, Pos2::ZERO).unwrap();
+        outer.connect(output(d), input(chip, 0)).unwrap();
+        outer.connect(output(clk), input(chip, 1)).unwrap();
+        set(&mut outer, d, true);
+        outer.step_clock(clk);
+        let q = |c: &Circuit| {
+            c.output_value(OutputPin {
+                component: chip,
+                index: 0,
+            })
+        };
+        assert!(q(&outer));
+
+        let mut inside = outer.chip_workbench(0).unwrap();
+        let lamp = part(&inside, "Q");
+        inside.move_to(lamp, Pos2::new(300.0, 40.0));
+        assert_eq!(outer.redefine_chip("Bit", &inside), Ok(true));
+        assert!(q(&outer), "the bit survived");
+        // The clock is still high, so settling after the edit was no new edge.
+        set(&mut outer, d, false);
+        assert!(q(&outer));
+        outer.step_clock(clk);
+        outer.step_clock(clk);
+        assert!(!q(&outer));
+    }
+
+    /// A project with a Half Adder chip, a Full Adder chip made of two of them
+    /// and an OR gate, and on the canvas: one Full Adder, one bare Half Adder.
+    /// Returns the circuit and the Full Adder and Half Adder on the canvas.
+    fn adders() -> (Circuit, ComponentId, ComponentId) {
+        let mut ha = half_adder();
+        ha.define_chip("Half Adder").unwrap();
+        let mut fa = ha.empty_with_chips();
+        let a = fa.add(ComponentKind::Switch, Pos2::new(0.0, 0.0));
+        let b = fa.add(ComponentKind::Switch, Pos2::new(0.0, 100.0));
+        let cin = fa.add(ComponentKind::Switch, Pos2::new(0.0, 200.0));
+        fa.set_label(cin, "Cin");
+        let h1 = fa.add_chip(0, Pos2::new(100.0, 0.0)).unwrap();
+        let h2 = fa.add_chip(0, Pos2::new(200.0, 100.0)).unwrap();
+        let or = fa.add(ComponentKind::Or, Pos2::new(300.0, 200.0));
+        let sum = fa.add(ComponentKind::Lamp, Pos2::new(400.0, 0.0));
+        let cout = fa.add(ComponentKind::Lamp, Pos2::new(400.0, 200.0));
+        fa.set_label(sum, "Sum");
+        fa.set_label(cout, "Cout");
+        fa.connect(output(a), input(h1, 0)).unwrap();
+        fa.connect(output(b), input(h1, 1)).unwrap();
+        fa.connect(pin_out(h1, 0), input(h2, 0)).unwrap();
+        fa.connect(output(cin), input(h2, 1)).unwrap();
+        fa.connect(pin_out(h1, 1), input(or, 0)).unwrap();
+        fa.connect(pin_out(h2, 1), input(or, 1)).unwrap();
+        fa.connect(pin_out(h2, 0), input(sum, 0)).unwrap();
+        fa.connect(output(or), input(cout, 0)).unwrap();
+        fa.replace_with_chip("Full Adder").unwrap();
+
+        let mut root = fa.empty_with_chips();
+        let full = root.add_chip(1, Pos2::new(100.0, 0.0)).unwrap();
+        let half = root.add_chip(0, Pos2::new(100.0, 200.0)).unwrap();
+        (root, full, half)
+    }
+
+    /// Switches in, lamps out, around the chip `chip` with `n` inputs; returns the lamps.
+    fn surround(
+        c: &mut Circuit,
+        chip: ComponentId,
+        n: usize,
+        outputs: usize,
+    ) -> (Vec<ComponentId>, Vec<ComponentId>) {
+        let switches: Vec<_> = (0..n)
+            .map(|i| {
+                let s = c.add(ComponentKind::Switch, Pos2::ZERO);
+                c.set_label(s, format!("in{}{i}", chip.0));
+                c.connect(output(s), input(chip, i)).unwrap();
+                s
+            })
+            .collect();
+        let lamps: Vec<_> = (0..outputs)
+            .map(|i| {
+                let l = c.add(ComponentKind::Lamp, Pos2::ZERO);
+                c.set_label(l, format!("out{}{i}", chip.0));
+                c.connect(pin_out(chip, i), input(l, 0)).unwrap();
+                l
+            })
+            .collect();
+        (switches, lamps)
+    }
+
+    #[test]
+    fn a_chip_can_hold_chips_and_works_like_the_circuit_it_was_made_from() {
+        let (mut root, full, _) = adders();
+        let (switches, lamps) = surround(&mut root, full, 3, 2);
+        let def = root.component(full).unwrap().chip().unwrap();
+        assert_eq!(def.input_names(), ["A", "B", "Cin"]);
+        assert_eq!(def.output_names(), ["Sum", "Cout"]);
+        for n in 0..8u8 {
+            let bits = [n & 1 != 0, n & 2 != 0, n & 4 != 0];
+            for (switch, bit) in switches.iter().zip(bits) {
+                set(&mut root, *switch, bit);
+            }
+            let total = bits.iter().filter(|&&b| b).count();
+            assert_eq!(lit(&root, lamps[0]), total % 2 == 1, "sum for {bits:?}");
+            assert_eq!(lit(&root, lamps[1]), total >= 2, "carry for {bits:?}");
+        }
+    }
+
+    #[test]
+    fn a_chip_cannot_be_placed_inside_itself_or_inside_a_chip_that_holds_it() {
+        let (root, full, _) = adders();
+        // Index 0 is the Half Adder, 1 the Full Adder, which holds Half Adders.
+        let mut inside_full = root.chip_workbench_of(full).unwrap();
+        assert!(
+            inside_full.can_place_chip(0),
+            "a Half Adder may go in a Full Adder"
+        );
+        assert!(
+            !inside_full.can_place_chip(1),
+            "a Full Adder may not go in itself"
+        );
+        assert!(inside_full.add_chip(1, Pos2::ZERO).is_none());
+
+        let mut inside_half = root.chip_workbench(0).unwrap();
+        assert!(!inside_half.can_place_chip(0), "not in itself");
+        assert!(
+            !inside_half.can_place_chip(1),
+            "not in a chip that holds it"
+        );
+        assert!(inside_half.add_chip(1, Pos2::ZERO).is_none());
+        assert!(!root.can_place_chip(7), "no such chip");
+
+        // The same rule holds if such a circuit is handed in some other way.
+        let mut sneaky = root.empty_with_chips();
+        sneaky.add(ComponentKind::Switch, Pos2::ZERO);
+        sneaky.add(ComponentKind::Lamp, Pos2::ZERO);
+        sneaky.add_chip(1, Pos2::ZERO).unwrap();
+        let mut root = root;
+        let revision = root.revision();
+        assert_eq!(
+            root.redefine_chip("Half Adder", &sneaky),
+            Err(ChipError::Cycle)
+        );
+        assert_eq!(
+            root.redefine_chip("Full Adder", &sneaky),
+            Err(ChipError::Cycle)
+        );
+        assert_eq!(root.revision(), revision);
+    }
+
+    #[test]
+    fn editing_a_chip_inside_a_chip_changes_every_copy_everywhere() {
+        let (mut root, full, half) = adders();
+        let (full_in, full_out) = surround(&mut root, full, 3, 2);
+        let (half_in, half_out) = surround(&mut root, half, 2, 2);
+
+        // Open the Full Adder, then one of the Half Adders inside it.
+        let mut inside_full = root.chip_workbench_of(full).unwrap();
+        let inner_half = inside_full
+            .components()
+            .iter()
+            .find(|c| c.kind == ComponentKind::Chip)
+            .unwrap()
+            .id;
+        let mut inside_half = inside_full.chip_workbench_of(inner_half).unwrap();
+        // Make the carry an OR instead of an AND.
+        let and = inside_half
+            .components()
+            .iter()
+            .find(|c| c.kind == ComponentKind::And)
+            .unwrap()
+            .id;
+        inside_half.remove(and);
+        let or = inside_half.add(ComponentKind::Or, Pos2::new(100.0, 100.0));
+        let (a, b, carry) = (
+            part(&inside_half, "A"),
+            part(&inside_half, "B"),
+            part(&inside_half, "C"),
+        );
+        inside_half.connect(output(a), input(or, 0)).unwrap();
+        inside_half.connect(output(b), input(or, 1)).unwrap();
+        inside_half.connect(output(or), input(carry, 0)).unwrap();
+
+        // What the app does as the edit happens: into every level above, then
+        // the chip around it into the levels above that.
+        assert_eq!(
+            inside_full.redefine_chip("Half Adder", &inside_half),
+            Ok(true)
+        );
+        assert_eq!(root.redefine_chip("Half Adder", &inside_half), Ok(true));
+        // The Full Adder was already rebuilt around the new Half Adder.
+        assert_eq!(root.redefine_chip("Full Adder", &inside_full), Ok(false));
+
+        // The Half Adder on the canvas changed: carry = A or B.
+        set(&mut root, half_in[0], true);
+        assert!(lit(&root, half_out[1]), "carry is now A or B");
+        // And so did both inside the Full Adder: A alone now carries out.
+        set(&mut root, full_in[0], true);
+        assert!(lit(&root, full_out[1]), "the Full Adder carries on A alone");
+        assert!(lit(&root, full_out[0]), "and its sum is still odd");
+        // The definitions stay single and the same everywhere.
+        assert_eq!(root.chips().len(), 2);
+        let used = root
+            .component(full)
+            .unwrap()
+            .chip()
+            .unwrap()
+            .template()
+            .components()
+            .iter()
+            .find(|c| c.kind == ComponentKind::Chip)
+            .unwrap()
+            .chip()
+            .unwrap()
+            .template()
+            .components()
+            .len();
+        assert_eq!(
+            used, 6,
+            "the Half Adder inside the Full Adder is the new one"
+        );
+        assert_eq!(
+            root.chips()[0]
+                .template()
+                .components()
+                .iter()
+                .filter(|c| c.kind == ComponentKind::Or)
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn nested_flip_flops_keep_their_bits_when_an_inner_chip_is_edited() {
+        let mut bit = one_bit_register();
+        bit.define_chip("Bit").unwrap();
+        let mut pair = bit.empty_with_chips();
+        let d = pair.add(ComponentKind::Switch, Pos2::new(0.0, 0.0));
+        let clk = pair.add(ComponentKind::Clock, Pos2::new(0.0, 100.0));
+        let first = pair.add_chip(0, Pos2::new(100.0, 0.0)).unwrap();
+        let second = pair.add_chip(0, Pos2::new(200.0, 0.0)).unwrap();
+        let q = pair.add(ComponentKind::Lamp, Pos2::new(300.0, 0.0));
+        pair.set_label(d, "D");
+        pair.set_label(clk, "CLK");
+        pair.set_label(q, "Q2");
+        pair.connect(output(d), input(first, 0)).unwrap();
+        pair.connect(output(clk), input(first, 1)).unwrap();
+        pair.connect(output(clk), input(second, 1)).unwrap();
+        pair.connect(pin_out(first, 0), input(second, 0)).unwrap();
+        pair.connect(pin_out(second, 0), input(q, 0)).unwrap();
+        pair.replace_with_chip("Pair").unwrap();
+
+        let mut root = pair.empty_with_chips();
+        let chip = root.add_chip(1, Pos2::ZERO).unwrap();
+        let (switches, lamps) = surround(&mut root, chip, 2, 1);
+        let (d, clk) = (switches[0], switches[1]);
+        // The clock is a switch here, but its high level still counts as an edge.
+        set(&mut root, d, true);
+        set(&mut root, clk, true);
+        set(&mut root, clk, false);
+        set(&mut root, clk, true);
+        assert!(
+            lit(&root, lamps[0]),
+            "two edges carried the bit through both"
+        );
+        let state = root.chip_state(chip);
+        assert!(state.chips.iter().any(|(_, s)| s.high.iter().any(|&h| h)));
+
+        // Move the lamp inside a Bit; the Pair keeps what it holds.
+        let mut inside = root.chip_workbench(0).unwrap();
+        let lamp = part(&inside, "Q");
+        inside.move_to(lamp, Pos2::new(250.0, 50.0));
+        assert_eq!(root.redefine_chip("Bit", &inside), Ok(true));
+        assert!(lit(&root, lamps[0]));
+        assert_eq!(root.chip_state(chip), state);
+    }
+
+    #[test]
+    fn chip_uses_lists_the_canvas_and_the_chips_that_hold_it() {
+        let (mut root, full, half) = adders();
+        let uses = root.chip_uses("Half Adder");
+        let labels = |u: &ChipUse| u.copies.iter().map(|c| c.label.clone()).collect::<Vec<_>>();
+        assert_eq!(uses.len(), 2);
+        assert_eq!(
+            (uses[0].holder.clone(), labels(&uses[0])),
+            (None, vec!["Half Adder".to_owned()])
+        );
+        assert_eq!(
+            uses[0].copies[0].id, half,
+            "the id is the part on the canvas"
+        );
+        assert_eq!(uses[1].holder.as_deref(), Some("Full Adder"));
+        assert_eq!(labels(&uses[1]), ["Half Adder", "Half Adder 2"]);
+        // The ids are those of the parts in the Full Adder's own circuit.
+        let inside = root.chip_workbench(1).unwrap();
+        for copy in &uses[1].copies {
+            assert_eq!(inside.component(copy.id).unwrap().label, copy.label);
+        }
+        assert!(uses.iter().all(|u| u.holder_in_use));
+        assert_eq!(root.component(half).unwrap().label, "Half Adder");
+        // Take the Full Adder off the canvas: what is inside it is no longer in use.
+        root.remove(full);
+        let uses = root.chip_uses("Half Adder");
+        assert_eq!(uses.len(), 2);
+        assert!(!uses[1].holder_in_use, "{uses:?}");
+        assert!(
+            root.chip_uses("Full Adder").is_empty(),
+            "nothing holds or places the Full Adder now"
+        );
+    }
+
+    #[test]
+    fn a_definition_in_use_cannot_be_removed_until_nothing_uses_it() {
+        let (mut root, full, half) = adders();
+        let revision = root.revision();
+        // Used on the canvas and inside the Full Adder.
+        let err = root.remove_chip_definition("Half Adder").unwrap_err();
+        assert_eq!(err.len(), 2);
+        assert_eq!(root.chips().len(), 2);
+        assert_eq!(root.revision(), revision, "nothing changed");
+        // Used only inside the Full Adder, which is used on the canvas.
+        root.remove(half);
+        let err = root.remove_chip_definition("Half Adder").unwrap_err();
+        assert_eq!(err.len(), 1);
+        assert_eq!(err[0].holder.as_deref(), Some("Full Adder"));
+        // The Full Adder itself is used on the canvas.
+        assert!(root.remove_chip_definition("Full Adder").is_err());
+        // Remove the copy, then the Full Adder goes, and then the Half Adder.
+        root.remove(full);
+        assert!(
+            root.remove_chip_definition("Half Adder").is_err(),
+            "still inside the Full Adder"
+        );
+        assert_eq!(root.remove_chip_definition("Full Adder"), Ok(()));
+        assert_eq!(root.chips().len(), 1);
+        assert!(root.revision() > revision);
+        assert_eq!(root.remove_chip_definition("Half Adder"), Ok(()));
+        assert!(root.chips().is_empty());
+        // Nothing left to remove is not a problem.
+        assert_eq!(root.remove_chip_definition("Half Adder"), Ok(()));
     }
 }

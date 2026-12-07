@@ -130,6 +130,46 @@ If the file you name doesn't exist yet, you get an empty canvas and Save writes 
   Every switch and lamp needs its own name (capitals count), so a name already in use is
   refused and the box stays open until you choose another.
 
+- **Chips:** wire a circuit once, name its switches (or clocks) and lamps, then choose
+  Chip → Make chip from this circuit… and give it a name. The circuit becomes one chip
+  whose inputs are its switches and clocks and whose outputs are its lamps, in order from the
+  top of the canvas down, each pin showing the name you gave it (A, B, S, C for a half
+  adder). The canvas now holds one copy of the chip, and the chip has its own button in the
+  toolbar (and in the right-click menu on empty canvas), so click it and then the canvas to
+  drop more. Wire chips like any other part: an output of one into an input of another, or
+  into a lamp, and flip switches to watch the outputs change. Each copy keeps its own flip-flop
+  bits, and copies that see a clock edge together all sample before any of them changes.
+  Rename a copy like a switch (double-click its name). Right-click a chip to show one of its
+  outputs in the timing diagram; the row stays on that output when the chip's pins are
+  reordered, and if the pin is deleted the row is marked "removed from its chip", keeps its
+  past, and records nothing from then on. Making a chip is one undo step that also takes the chip back.
+  **Edit inside:** double-click a chip (or right-click it and choose Edit inside) to see the
+  circuit it was made from. Rewire it, rename its switches and lamps, or move them: every copy
+  of the chip changes at once, and wires outside stay on the pins they were on, even if a pin
+  changes places. A wire is dropped only if the switch, clock or lamp behind its pin is
+  deleted. Flip-flops keep their bits. Back to circuit (above the canvas) returns, and is
+  refused until the circuit inside again has at least one switch or clock and one lamp.
+  Saving while inside saves the edit.
+
+  **Chips inside chips:** make a chip from a canvas that has chips on it, such as a Full Adder
+  from two Half Adders and an OR, and the chips become part of it. Open the Full Adder, then
+  double-click a Half Adder in it to go one level further down; the bar above the canvas
+  shows where you are (Circuit > Full Adder > Half Adder) and Back goes up one level. Each
+  level you leave is waiting as it was: the same part selected, the same view, the same undo
+  history. A change to the Half Adder reaches every Half Adder everywhere: on the canvas, in
+  the Full Adder and in any other chip that holds one. Undo and Redo work on the level you are
+  in; once you are back on the circuit in the file, the whole visit is one undo step.
+  A chip can't go inside itself, nor inside a chip that holds it, so such chips are left out
+  of the toolbar while you are inside them. Chips can't be made or removed while a chip is open.
+
+  **Removing a chip:** the Chip menu lists every chip in the project. Choosing one shows its
+  pins and where it is used: on the canvas, and inside which other chips, with the name of
+  each copy. Click a copy to go there with it selected: on the canvas, or inside the chip that
+  holds it, opened even if that chip isn't placed anywhere (Back returns). If nothing uses it, Remove chip takes it out of the project (and the toolbar);
+  Undo brings it back. If something does, the button stays disabled and nothing disappears:
+  delete those copies first. A chip held only by another chip that isn't used anywhere is
+  marked as such, since removing that one first frees it.
+
 New switches are named A, B, C, … clocks CLK, CLK2, … and lamps Y1, Y2, … in the order you place them.
 
 The simulation settles the circuit after every change. Feedback loops that settle, such as
@@ -139,7 +179,10 @@ feeding itself) shows a warning in the status bar.
 ## File format
 
 Circuits are saved as readable JSON: each part's kind, position, label and switch state,
-each gate's output, and the wires between them. Saving the outputs means a latch reopens
+each gate's output, and the wires between them. A chip's definition is written once, in a
+`chips` list, however many copies are placed, so the project is still one file (such files
+are format version 2; files without chips stay version 1). A chip that holds other chips is
+listed after them, and what the chips inside it hold is saved too. Saving the outputs means a latch reopens
 holding the bit it had. See the comment at the top of [`src/file.rs`](src/file.rs).
 
 ## Tests

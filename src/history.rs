@@ -43,6 +43,12 @@ impl History {
         !self.redo.is_empty()
     }
 
+    /// Takes `circuit` as the state the last step ended in, without making a
+    /// step of the difference, so redo still works.
+    pub fn accept(&mut self, circuit: &Circuit) {
+        self.committed = circuit.clone();
+    }
+
     pub fn committed_revision(&self) -> u64 {
         self.committed.revision()
     }

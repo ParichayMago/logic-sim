@@ -1,7 +1,7 @@
 //! Why a signal has the level it has: the part that drives it and what its
 //! inputs read, put into words for the timing diagram.
 
-use crate::circuit::{Circuit, ComponentId, ComponentKind, InputPin, OutputPin, Wire};
+use crate::circuit::{Circuit, Component, ComponentId, ComponentKind, InputPin, OutputPin, Wire};
 use crate::timing::{part_name, signal_level, signal_name};
 
 /// One input of the part that drives a signal.
@@ -63,6 +63,18 @@ pub fn input_label(kind: ComponentKind, index: usize) -> String {
         ComponentKind::Jk => ["J", "clock", "K", "reset"][index].to_owned(),
         ComponentKind::Not | ComponentKind::Lamp => "input".to_owned(),
         _ => format!("input {}", index + 1),
+    }
+}
+
+/// What the explanation calls input `index` of part `c`: a chip's pins go by
+/// their names.
+pub fn pin_label(c: &Component, index: usize) -> String {
+    match c
+        .chip()
+        .and_then(|d| d.input_names().get(index).map(|n| (*n).to_owned()))
+    {
+        Some(name) => name,
+        None => input_label(c.kind, index),
     }
 }
 
@@ -190,7 +202,7 @@ pub fn explain(circuit: &Circuit, pin: OutputPin) -> Option<Explanation> {
         };
         let (from, from_pin) = input_from(circuit, pin);
         ExplainedInput {
-            label: input_label(kind, index),
+            label: pin_label(c, index),
             pin,
             from,
             from_pin,
@@ -271,6 +283,13 @@ pub fn explain(circuit: &Circuit, pin: OutputPin) -> Option<Explanation> {
                 format!("{signal} is {word} because {cause}.")
             };
         }
+        ComponentKind::Chip => {
+            let chip = c.chip().map_or("chip", |d| d.name());
+            explanation.reason = format!(
+                "{signal} is {word} because of what the circuit inside {chip} makes of its inputs."
+            );
+            explanation.inputs = current;
+        }
         _ => {
             let cause = gate_cause(kind, &current, level);
             explanation.reason = format!("{signal} is {word} because {cause}.");
@@ -290,16 +309,19 @@ pub fn describe_edit(old: &Circuit, new: &Circuit) -> Option<String> {
         .filter(|id| new.component(*id).is_none())
         .collect();
     let touches = |w: &Wire| gone.contains(&w.from.component) || gone.contains(&w.to.component);
+    // Wires are compared by the parts behind a chip's pins, not their
+    // numbers, so moving a chip's pins around doesn't count as rewiring.
+    let (old_wires, new_wires) = (old.stable_wires(), new.stable_wires());
     let cut: Vec<Wire> = old
         .wires()
         .iter()
-        .filter(|w| !new.wires().contains(w) && !touches(w))
+        .filter(|w| !new_wires.contains(&old.stable_wire(w)) && !touches(w))
         .copied()
         .collect();
     let added: Vec<Wire> = new
         .wires()
         .iter()
-        .filter(|w| !old.wires().contains(w))
+        .filter(|w| !old_wires.contains(&new.stable_wire(w)))
         .copied()
         .collect();
     let source = |circuit: &Circuit, w: &Wire| {
@@ -308,7 +330,7 @@ pub fn describe_edit(old: &Circuit, new: &Circuit) -> Option<String> {
     let target = |circuit: &Circuit, w: &Wire| {
         let part = part_name(circuit, w.to.component).unwrap_or_else(|| "a part".to_owned());
         match circuit.component(w.to.component) {
-            Some(c) => format!("{part} {}", input_label(c.kind, w.to.index)),
+            Some(c) => format!("{part} {}", pin_label(c, w.to.index)),
             None => part,
         }
     };
@@ -320,7 +342,8 @@ pub fn describe_edit(old: &Circuit, new: &Circuit) -> Option<String> {
         }
     }
     for w in &added {
-        parts.push(match cut.iter().find(|c| c.to == w.to) {
+        let to = new.stable_wire(w).to;
+        parts.push(match cut.iter().find(|c| old.stable_wire(c).to == to) {
             Some(was) => format!(
                 "Rewired {} from {} to {}",
                 target(new, w),
@@ -335,7 +358,8 @@ pub fn describe_edit(old: &Circuit, new: &Circuit) -> Option<String> {
         });
     }
     for w in &cut {
-        if !added.iter().any(|a| a.to == w.to) {
+        let to = old.stable_wire(w).to;
+        if !added.iter().any(|a| new.stable_wire(a).to == to) {
             parts.push(format!(
                 "Cut the wire from {} into {}",
                 source(old, w),
@@ -343,5 +367,30 @@ pub fn describe_edit(old: &Circuit, new: &Circuit) -> Option<String> {
             ));
         }
     }
+    parts.extend(lost_chip_pins(old, new));
     (!parts.is_empty()).then(|| parts.join("; "))
+}
+
+/// For each pin a chip had in `old` and no longer has in `new`, such as
+/// "Removed output C of Half Adder". Pins that only changed places aren't lost.
+pub fn lost_chip_pins(old: &Circuit, new: &Circuit) -> Vec<String> {
+    let mut lost = Vec::new();
+    for c in old.components() {
+        let (Some(was), Some(now)) = (c.chip(), new.component(c.id).and_then(|n| n.chip())) else {
+            continue;
+        };
+        let name = part_name(old, c.id).unwrap_or_else(|| was.name().to_owned());
+        let pins = [
+            ("input", was.input_parts(), now.input_parts()),
+            ("output", was.output_parts(), now.output_parts()),
+        ];
+        for (what, before, after) in pins {
+            for (part, pin) in before {
+                if !after.iter().any(|(p, _)| *p == part) {
+                    lost.push(format!("Removed {what} {pin} of {name}"));
+                }
+            }
+        }
+    }
+    lost
 }

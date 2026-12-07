@@ -17,7 +17,7 @@ use egui::{
 
 use crate::circuit::{Circuit, ComponentId, ComponentKind, InputPin, OutputPin};
 use crate::draw;
-use crate::explain::{Explanation, describe_edit, explain};
+use crate::explain::{Explanation, describe_edit, explain, lost_chip_pins};
 
 /// Columns kept; older ones are dropped as new ones arrive.
 const MAX_COLUMNS: usize = 2000;
@@ -67,6 +67,13 @@ impl Source {
         match self {
             Source::Signal(pin) => vec![*pin],
             Source::Bus(bits) => bits.clone(),
+        }
+    }
+
+    fn pins_mut(&mut self) -> &mut [OutputPin] {
+        match self {
+            Source::Signal(pin) => std::slice::from_mut(pin),
+            Source::Bus(bits) => bits,
         }
     }
 
@@ -133,6 +140,74 @@ struct Trace {
     format: BusFormat,
     /// One entry per column; `None` before the row was added.
     values: Vec<Option<u32>>,
+    /// For each pin of `source` that is an output of a chip, the lamp inside
+    /// the chip that it is. Pin numbers change when a chip is edited; this
+    /// is what keeps the row on the signal it was picked for.
+    anchors: Vec<Option<ComponentId>>,
+    /// The row's name when it last had one, for showing it after its pin is gone.
+    last_name: String,
+    /// Whether a chip pin of the row has been deleted from its chip. The row
+    /// keeps its past and shows nothing from then on.
+    removed: bool,
+}
+
+impl Trace {
+    fn new(circuit: &Circuit, source: Source, format: BusFormat, values: Vec<Option<u32>>) -> Self {
+        Self {
+            anchors: source
+                .pins()
+                .iter()
+                .map(|p| anchor_of(circuit, *p))
+                .collect(),
+            last_name: source.name(circuit).unwrap_or_default(),
+            removed: false,
+            source,
+            format,
+            values,
+        }
+    }
+
+    /// What the row is called: its name, and that it was removed if it was.
+    fn label(&self, circuit: &Circuit) -> String {
+        if self.removed {
+            return format!("{} (removed)", self.last_name);
+        }
+        self.source
+            .name(circuit)
+            .unwrap_or_else(|| self.last_name.clone())
+    }
+
+    fn is_signal(&self, pin: OutputPin) -> bool {
+        !self.removed && self.source == Source::Signal(pin)
+    }
+
+    /// The row's pins as numbered in `frame`, a circuit from before the chips
+    /// were last edited, if they were there.
+    fn pins_in(&self, frame: &Circuit) -> Vec<OutputPin> {
+        self.source
+            .pins()
+            .into_iter()
+            .zip(&self.anchors)
+            .filter_map(|(pin, anchor)| pin_in(frame, pin, *anchor))
+            .collect()
+    }
+}
+
+/// The lamp inside a chip that its output pin `pin` is, if it is a chip's.
+fn anchor_of(circuit: &Circuit, pin: OutputPin) -> Option<ComponentId> {
+    circuit.component(pin.component)?.output_anchor(pin.index)
+}
+
+/// Where the output `pin` is numbered in `circuit` if it was the pin behind
+/// `anchor`. Pins that aren't a chip's keep their number.
+fn pin_in(circuit: &Circuit, pin: OutputPin, anchor: Option<ComponentId>) -> Option<OutputPin> {
+    let Some(anchor) = anchor else {
+        return Some(pin);
+    };
+    Some(OutputPin {
+        component: pin.component,
+        index: circuit.component(pin.component)?.output_index_of(anchor)?,
+    })
 }
 
 /// The explanation of a signal at one step, with the flip-flop edge behind it.
@@ -290,7 +365,7 @@ pub fn signal_level(circuit: &Circuit, pin: OutputPin) -> Option<bool> {
     let c = circuit.component(pin.component)?;
     match c.kind {
         ComponentKind::Lamp => (pin.index == 0).then(|| c.value()),
-        kind => (pin.index < kind.output_count()).then(|| c.output(pin.index)),
+        _ => (pin.index < c.output_count()).then(|| c.output(pin.index)),
     }
 }
 
@@ -323,6 +398,11 @@ pub fn signal_name(circuit: &Circuit, pin: OutputPin) -> Option<String> {
             "Q"
         };
         format!("{base} {q}")
+    } else if let Some(name) = c
+        .chip()
+        .and_then(|d| d.output_names().get(pin.index).copied())
+    {
+        format!("{base} {name}")
     } else {
         base
     })
@@ -335,7 +415,7 @@ pub fn candidates(circuit: &Circuit) -> Vec<OutputPin> {
         if matches!(c.kind, ComponentKind::High | ComponentKind::Low) {
             continue;
         }
-        for index in 0..c.kind.output_count().max(1) {
+        for index in 0..c.output_count().max(1) {
             pins.push(OutputPin {
                 component: c.id,
                 index,
@@ -355,8 +435,8 @@ impl Timing {
         self.traces
             .iter()
             .filter_map(|t| match t.source {
-                Source::Signal(pin) => Some(pin),
-                Source::Bus(_) => None,
+                Source::Signal(pin) if !t.removed => Some(pin),
+                _ => None,
             })
             .collect()
     }
@@ -378,7 +458,7 @@ impl Timing {
     }
 
     pub fn contains(&self, pin: OutputPin) -> bool {
-        self.traces.iter().any(|t| t.source == Source::Signal(pin))
+        self.traces.iter().any(|t| t.is_signal(pin))
     }
 
     /// Steps recorded so far, counting the starting state as step 0.
@@ -430,7 +510,7 @@ impl Timing {
                 .traces
                 .iter()
                 .map(|t| SnapshotRow {
-                    name: t.source.name(circuit).unwrap_or_default(),
+                    name: t.label(circuit),
                     bits: t.source.bits(),
                     format: t.format,
                     values: t.values[columns.clone()].to_vec(),
@@ -524,13 +604,18 @@ impl Timing {
         explain(self.frame_at(step)?, pin)
     }
 
+    /// Like [`Self::explain_at`] for `pin` as numbered in the circuit at `step`,
+    /// followed to another step, where a chip's pins may be numbered differently.
     fn why_item(&self, pin: OutputPin, step: usize) -> Option<WhyItem> {
         let explanation = self.explain_at(pin, step)?;
+        let anchor = anchor_of(self.frame_at(step)?, pin);
+        let edge_at = |at: usize| {
+            let frame = self.frame_at(at)?;
+            explain(frame, pin_in(frame, pin, anchor)?)?.edge
+        };
         let edge_note = explanation.edge.map(|serial| {
             let mut first = step;
-            while first > self.total - self.kept
-                && self.explain_at(pin, first - 1).and_then(|e| e.edge) == Some(serial)
-            {
+            while first > self.total - self.kept && edge_at(first - 1) == Some(serial) {
                 first -= 1;
             }
             if first > self.total - self.kept {
@@ -551,7 +636,7 @@ impl Timing {
         let i = self.inspected.as_ref()?;
         let trace = &self.traces[row];
         let frame = self.frame_at(step)?;
-        let mut trail = vec![trace.source.name(circuit).unwrap_or_default()];
+        let mut trail = vec![trace.label(circuit)];
         trail.extend(
             i.trail
                 .iter()
@@ -559,7 +644,7 @@ impl Timing {
         );
         let pins = match i.trail.last() {
             Some(pin) => vec![*pin],
-            None => trace.source.pins(),
+            None => trace.pins_in(frame),
         };
         Some(Why {
             step,
@@ -597,7 +682,7 @@ impl Timing {
         self.value_at(row, step)?;
         let trace = self.traces.get(row)?;
         let mut lines = Vec::new();
-        for pin in trace.source.pins() {
+        for pin in trace.pins_in(self.frame_at(step)?) {
             let item = self.why_item(pin, step)?;
             lines.extend(item.explanation.lines());
             lines.extend(item.edge_note);
@@ -610,7 +695,7 @@ impl Timing {
         let column = step.checked_sub(self.total - self.kept)?;
         self.traces
             .iter()
-            .find(|t| t.source == Source::Signal(pin))?
+            .find(|t| t.is_signal(pin))?
             .values
             .get(column)
             .copied()
@@ -627,10 +712,7 @@ impl Timing {
 
     /// What a signal did, one entry per kept column, oldest first.
     pub fn levels(&self, pin: OutputPin) -> Option<Vec<Option<bool>>> {
-        let trace = self
-            .traces
-            .iter()
-            .find(|t| t.source == Source::Signal(pin))?;
+        let trace = self.traces.iter().find(|t| t.is_signal(pin))?;
         Some(trace.values.iter().map(|v| v.map(|v| v != 0)).collect())
     }
 
@@ -671,15 +753,12 @@ impl Timing {
         self.start_if_empty(circuit);
         let mut values = vec![None; self.kept];
         *values.last_mut().unwrap() = Some(value);
-        self.traces.push(Trace {
-            source,
-            format,
-            values,
-        });
+        self.traces
+            .push(Trace::new(circuit, source, format, values));
     }
 
     pub fn remove(&mut self, pin: OutputPin) {
-        self.traces.retain(|t| t.source != Source::Signal(pin));
+        self.traces.retain(|t| !t.is_signal(pin));
     }
 
     /// How the bus in this row (counting from the top) is written.
@@ -761,22 +840,61 @@ impl Timing {
     /// edit is a step of its own: that column keeps the circuit as it was and
     /// a new one starts with the rewired circuit.
     pub fn refresh(&mut self, circuit: &Circuit) {
-        if self
-            .frames
-            .last()
-            .is_some_and(|last| last.wires() != circuit.wires())
-        {
+        if self.frames.last().is_some_and(|last| {
+            last.stable_wires() != circuit.stable_wires()
+                || !lost_chip_pins(last, circuit).is_empty()
+        }) {
             self.step(circuit);
         } else {
             self.update_newest(circuit);
         }
     }
 
+    /// Keeps each row on the signal it was picked for when the pins of a chip
+    /// have changed places, and marks the rows whose pin was deleted.
+    fn follow_chip_pins(&mut self, circuit: &Circuit) {
+        let inspected = self
+            .inspected
+            .as_ref()
+            .and_then(|i| self.traces.iter().position(|t| t.source == i.source));
+        for t in &mut self.traces {
+            let mut removed = false;
+            for (pin, anchor) in t.source.pins_mut().iter_mut().zip(&t.anchors) {
+                let Some(anchor) = anchor else {
+                    continue;
+                };
+                match circuit
+                    .component(pin.component)
+                    .map(|c| c.output_index_of(*anchor))
+                {
+                    Some(Some(index)) => pin.index = index,
+                    Some(None) => removed = true,
+                    None => {}
+                }
+            }
+            t.removed = removed;
+        }
+        if let (Some(row), Some(i)) = (inspected, self.inspected.as_mut()) {
+            i.source = self.traces[row].source.clone();
+        }
+    }
+
     fn update_newest(&mut self, circuit: &Circuit) {
-        self.traces.retain(|t| t.source.value(circuit).is_some());
+        self.follow_chip_pins(circuit);
+        self.traces
+            .retain(|t| t.removed || t.source.value(circuit).is_some());
         for t in &mut self.traces {
             if let Some(last) = t.values.last_mut() {
-                *last = t.source.value(circuit);
+                *last = if t.removed {
+                    None
+                } else {
+                    t.source.value(circuit)
+                };
+            }
+            if !t.removed
+                && let Some(name) = t.source.name(circuit)
+            {
+                t.last_name = name;
             }
         }
         if let Some(last) = self.frames.last_mut()
@@ -800,6 +918,7 @@ impl Timing {
         let rows: Vec<_> = self
             .traces
             .drain(..)
+            .filter(|t| !t.removed)
             .map(|t| (t.source, t.format))
             .collect();
         for (source, format) in rows {
@@ -998,7 +1117,7 @@ impl Timing {
                     .iter()
                     .enumerate()
                     .map(|(row, t)| {
-                        let name = t.source.name(circuit).unwrap_or_default();
+                        let name = t.label(circuit);
                         let value = value_text(t.source.bits(), t.format, self.value_at(row, step));
                         format!("{name}={value}")
                     })
@@ -1284,7 +1403,7 @@ impl Timing {
                 Stroke::new(1.0, faint.gamma_multiply(0.4)),
             );
 
-            let name = trace.source.name(circuit).unwrap_or_default();
+            let name = trace.label(circuit);
             let is_bus = trace.source.bits() > 1;
             let buttons_width = if is_bus {
                 REMOVE_SIZE + FORMAT_WIDTH + 8.0
@@ -1295,20 +1414,47 @@ impl Timing {
                 Pos2::new(rect.left(), y0),
                 Pos2::new(plot_left - buttons_width, y0 + ROW_HEIGHT),
             );
-            painter.with_clip_rect(label_clip).text(
-                Pos2::new(rect.left() + 4.0, y0 + ROW_HEIGHT / 2.0),
-                Align2::LEFT_CENTER,
-                name.as_str(),
-                FontId::proportional(14.0),
-                ink,
-            );
+            if trace.removed {
+                // The pin is gone from its chip; say so where it can't be clipped away.
+                let painter = painter.with_clip_rect(label_clip);
+                painter.text(
+                    Pos2::new(rect.left() + 4.0, y0 + 11.0),
+                    Align2::LEFT_CENTER,
+                    trace.last_name.as_str(),
+                    FontId::proportional(13.0),
+                    faint,
+                );
+                painter.text(
+                    Pos2::new(rect.left() + 4.0, y0 + ROW_HEIGHT - 9.0),
+                    Align2::LEFT_CENTER,
+                    "removed from its chip",
+                    FontId::proportional(11.0),
+                    crate::draw::EMPTY_PIN,
+                );
+            } else {
+                painter.with_clip_rect(label_clip).text(
+                    Pos2::new(rect.left() + 4.0, y0 + ROW_HEIGHT / 2.0),
+                    Align2::LEFT_CENTER,
+                    name.as_str(),
+                    FontId::proportional(14.0),
+                    ink,
+                );
+            }
             let button = Rect::from_center_size(
                 Pos2::new(plot_left - REMOVE_SIZE / 2.0 - 4.0, y0 + ROW_HEIGHT / 2.0),
                 vec2(REMOVE_SIZE, REMOVE_SIZE),
             );
             let button = ui
                 .put(button, egui::Button::new("\u{d7}").small())
-                .on_hover_text(format!("Remove {name} from the diagram"));
+                .on_hover_text(if trace.removed {
+                    format!(
+                        "{} was deleted from its chip, so nothing is recorded for it from \
+                         that step on. Click to remove the row.",
+                        trace.last_name
+                    )
+                } else {
+                    format!("Remove {name} from the diagram")
+                });
             if button.clicked() {
                 remove = Some(row);
             }

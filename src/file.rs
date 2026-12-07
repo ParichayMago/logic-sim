@@ -32,6 +32,22 @@
 //! an `inputs` number, 3 or 4. A `xor` or `xnor` with more than two is high (or,
 //! for `xnor`, low) when an odd number of its inputs are.
 //!
+//! A circuit can carry chip definitions. A file that has any is `"version": 2`
+//! and lists each one once, as a circuit of its own, in `chips`:
+//!
+//! ```json
+//! "chips": [
+//!   { "name": "Half Adder", "components": [ ... ], "wires": [ ... ] }
+//! ]
+//! ```
+//!
+//! The chip's inputs are that circuit's switches and clocks and its outputs are
+//! its lamps, each from the top of the canvas down and under the names they have
+//! there. A `chip` component names its definition in `chip` and has no `inputs`;
+//! `state` lists which of the parts inside it (counting in the order they are
+//! listed in the definition) were high when saved, so flip-flops keep their bits.
+//! Every chip placed from a definition shares it; there is one copy of it in the file.
+//!
 //! `output` is a gate's output when it was saved. For most gates it follows
 //! from the inputs, but in a feedback loop such as a latch it is the stored
 //! bit, so loading starts from it rather than working it out afresh. Missing
@@ -40,19 +56,32 @@
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::path::Path;
+use std::sync::Arc;
 
 use egui::pos2;
 use serde::{Deserialize, Serialize};
 
-use crate::circuit::{Circuit, ComponentId, ComponentKind, InputPin, OutputPin, Pin};
+use crate::circuit::{
+    ChipDef, ChipState, Circuit, ComponentId, ComponentKind, InputPin, OutputPin, Pin,
+};
 
 const FORMAT: &str = "logic-sim";
-const VERSION: u32 = 1;
+/// Files with chips need this one; others are still written as version 1.
+const VERSION: u32 = 2;
 
 #[derive(Serialize, Deserialize)]
 struct CircuitFile {
     format: String,
     version: u32,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    chips: Vec<ChipRecord>,
+    components: Vec<ComponentRecord>,
+    wires: Vec<WireRecord>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct ChipRecord {
+    name: String,
     components: Vec<ComponentRecord>,
     wires: Vec<WireRecord>,
 }
@@ -71,6 +100,115 @@ struct ComponentRecord {
     on: bool,
     #[serde(default, skip_serializing_if = "is_false")]
     output: bool,
+    /// The definition a chip was placed from.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    chip: Option<String>,
+    /// Which parts inside a chip are high; empty when none are.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    state: Vec<usize>,
+    /// The same for chips inside a chip.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    inner: Vec<InnerRecord>,
+}
+
+/// What a chip inside a chip holds: `part` is its position in the definition
+/// of the chip around it.
+#[derive(Serialize, Deserialize)]
+struct InnerRecord {
+    part: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    state: Vec<usize>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    inner: Vec<InnerRecord>,
+}
+
+fn high_parts(state: &ChipState) -> Vec<usize> {
+    state
+        .high
+        .iter()
+        .enumerate()
+        .filter_map(|(i, &high)| high.then_some(i))
+        .collect()
+}
+
+fn inner_records(state: &ChipState) -> Vec<InnerRecord> {
+    state
+        .chips
+        .iter()
+        .map(|(part, nested)| InnerRecord {
+            part: *part,
+            state: high_parts(nested),
+            inner: inner_records(nested),
+        })
+        .filter(|r| !(r.state.is_empty() && r.inner.is_empty()))
+        .collect()
+}
+
+/// What `high` and `inner` say about a chip whose circuit is `template`.
+fn chip_state_from(
+    template: &Circuit,
+    high: &[usize],
+    inner: &[InnerRecord],
+) -> Result<ChipState, String> {
+    let mut state = ChipState {
+        high: vec![false; template.components().len()],
+        chips: Vec::new(),
+    };
+    for &i in high {
+        *state
+            .high
+            .get_mut(i)
+            .ok_or_else(|| format!("there is no part {i} inside it"))? = true;
+    }
+    for record in inner {
+        let circuit = template
+            .components()
+            .get(record.part)
+            .and_then(|c| c.chip_circuit())
+            .ok_or_else(|| format!("part {} inside it is not a chip", record.part))?;
+        state.chips.push((
+            record.part,
+            chip_state_from(circuit, &record.state, &record.inner)?,
+        ));
+    }
+    Ok(state)
+}
+
+/// The definitions in use, each after the ones it has chips of, so that a
+/// file can be read from top to bottom.
+fn definitions_in_order(circuit: &Circuit) -> Vec<Arc<ChipDef>> {
+    fn collect(circuit: &Circuit, found: &mut Vec<Arc<ChipDef>>) {
+        for c in circuit.components() {
+            if let Some(def) = c.chip_def()
+                && !found.iter().any(|d| d.name() == def.name())
+            {
+                found.push(def.clone());
+                collect(def.template(), found);
+            }
+        }
+    }
+    let mut left: Vec<Arc<ChipDef>> = circuit.chips().to_vec();
+    for def in circuit.chips() {
+        collect(def.template(), &mut left);
+    }
+    collect(circuit, &mut left);
+    let mut ordered: Vec<Arc<ChipDef>> = Vec::new();
+    while !left.is_empty() {
+        let (ready, waiting): (Vec<_>, Vec<_>) = left.into_iter().partition(|d| {
+            d.template()
+                .components()
+                .iter()
+                .filter_map(|c| c.chip())
+                .all(|inner| ordered.iter().any(|o| o.name() == inner.name()))
+        });
+        if ready.is_empty() {
+            ordered.extend(waiting);
+            break;
+        }
+        ordered.extend(ready);
+        left = waiting;
+    }
+    ordered
 }
 
 #[derive(Serialize, Deserialize)]
@@ -116,40 +254,68 @@ impl fmt::Display for LoadError {
 
 impl std::error::Error for LoadError {}
 
-pub fn to_json(circuit: &Circuit) -> String {
+fn records(circuit: &Circuit) -> (Vec<ComponentRecord>, Vec<WireRecord>) {
     let ids: HashMap<ComponentId, u64> = circuit
         .components()
         .iter()
         .zip(0..)
         .map(|(c, n)| (c.id, n))
         .collect();
+    let components = circuit
+        .components()
+        .iter()
+        .map(|c| ComponentRecord {
+            id: ids[&c.id],
+            kind: c.kind,
+            x: c.pos.x,
+            y: c.pos.y,
+            label: (!c.label.is_empty()).then(|| c.label.clone()),
+            inputs: (c.kind != ComponentKind::Chip && c.input_count() != c.kind.input_count())
+                .then(|| c.input_count()),
+            on: c.switch_on,
+            output: c.kind.is_gate() && c.value(),
+            chip: c.chip().map(|d| d.name().to_owned()),
+            state: high_parts(&circuit.chip_state(c.id)),
+            inner: inner_records(&circuit.chip_state(c.id)),
+        })
+        .collect();
+    let wires = circuit
+        .wires()
+        .iter()
+        .map(|w| WireRecord {
+            from: ids[&w.from.component],
+            output: w.from.index,
+            to: ids[&w.to.component],
+            input: w.to.index,
+        })
+        .collect();
+    (components, wires)
+}
+
+pub fn to_json(circuit: &Circuit) -> String {
+    let (components, wires) = records(circuit);
     let file = CircuitFile {
         format: FORMAT.to_owned(),
-        version: VERSION,
-        components: circuit
-            .components()
+        version: if circuit.chips().is_empty()
+            && !circuit.components().iter().any(|c| c.chip().is_some())
+        {
+            1
+        } else {
+            VERSION
+        },
+        chips: definitions_in_order(circuit)
             .iter()
-            .map(|c| ComponentRecord {
-                id: ids[&c.id],
-                kind: c.kind,
-                x: c.pos.x,
-                y: c.pos.y,
-                label: (!c.label.is_empty()).then(|| c.label.clone()),
-                inputs: (c.input_count() != c.kind.input_count()).then(|| c.input_count()),
-                on: c.switch_on,
-                output: c.kind.is_gate() && c.value(),
+            .map(|def| {
+                let (components, wires) = records(def.template());
+                ChipRecord {
+                    name: def.name().to_owned(),
+                    components,
+                    wires,
+                }
             })
             .collect(),
-        wires: circuit
-            .wires()
-            .iter()
-            .map(|w| WireRecord {
-                from: ids[&w.from.component],
-                output: w.from.index,
-                to: ids[&w.to.component],
-                input: w.to.index,
-            })
-            .collect(),
+        components,
+        wires,
     };
     let mut json = serde_json::to_string_pretty(&file).expect("circuit serializes");
     json.push('\n');
@@ -173,45 +339,88 @@ pub fn from_json(json: &str) -> Result<Circuit, LoadError> {
     }
     let file: CircuitFile = serde_json::from_value(value).map_err(LoadError::Syntax)?;
 
+    // The definitions come first, so the chips placed from them can be built.
     let mut circuit = Circuit::new();
+    for chip in &file.chips {
+        let inside = build(circuit.empty_with_chips(), &chip.components, &chip.wires)
+            .map_err(|e| LoadError::Invalid(format!("chip {}: {e}", chip.name)))?;
+        circuit
+            .add_chip_definition(&chip.name, &inside)
+            .map_err(|e| LoadError::Invalid(format!("chip {}: {}", chip.name, e.message())))?;
+    }
+    build(circuit, &file.components, &file.wires).map_err(LoadError::Invalid)
+}
+
+/// Adds the parts and wires of a file to `circuit`, which may already hold chip definitions.
+fn build(
+    mut circuit: Circuit,
+    components: &[ComponentRecord],
+    wires: &[WireRecord],
+) -> Result<Circuit, String> {
     let mut ids = HashMap::new();
     let mut outputs = Vec::new();
-    for record in &file.components {
+    let mut chip_states = Vec::new();
+    for record in components {
         if !(record.x.is_finite() && record.y.is_finite()) {
-            return Err(LoadError::Invalid(format!(
-                "part {} has no valid position",
-                record.id
-            )));
+            return Err(format!("part {} has no valid position", record.id));
         }
-        let id = circuit.add(record.kind, pos2(record.x, record.y));
-        if let Some(n) = record.inputs {
-            if !record.kind.input_range().contains(&n) {
-                return Err(LoadError::Invalid(format!(
-                    "part {} can't have {n} inputs",
+        let pos = pos2(record.x, record.y);
+        let id = if record.kind == ComponentKind::Chip {
+            let name = record
+                .chip
+                .as_deref()
+                .ok_or_else(|| format!("chip part {} doesn't say which chip it is", record.id))?;
+            let index = circuit
+                .chips()
+                .iter()
+                .position(|d| d.name() == name)
+                .ok_or_else(|| {
+                    format!(
+                        "part {} is a chip called {name}, which isn't defined",
+                        record.id
+                    )
+                })?;
+            let id = circuit.add_chip(index, pos).expect("the chip exists");
+            if record.inputs.is_some() {
+                return Err(format!(
+                    "chip part {} can't have an inputs number",
                     record.id
-                )));
+                ));
             }
-            circuit.set_input_count(id, n);
-        }
+            let state = chip_state_from(
+                circuit.chips()[index].template(),
+                &record.state,
+                &record.inner,
+            )
+            .map_err(|why| format!("chip part {}: {why}", record.id))?;
+            chip_states.push((id, state));
+            id
+        } else {
+            let id = circuit.add(record.kind, pos);
+            if let Some(n) = record.inputs {
+                if !record.kind.input_range().contains(&n) {
+                    return Err(format!("part {} can't have {n} inputs", record.id));
+                }
+                circuit.set_input_count(id, n);
+            }
+            id
+        };
         if let Some(label) = &record.label {
             circuit.set_label(id, label.clone());
         }
         circuit.set_switch(id, record.on);
         outputs.push((id, record.output));
         if ids.insert(record.id, id).is_some() {
-            return Err(LoadError::Invalid(format!(
-                "two parts have id {}",
-                record.id
-            )));
+            return Err(format!("two parts have id {}", record.id));
         }
     }
 
     let mut driven = HashSet::new();
-    for w in &file.wires {
+    for w in wires {
         let lookup = |n: u64| {
-            ids.get(&n).copied().ok_or_else(|| {
-                LoadError::Invalid(format!("a wire connects to part {n}, which doesn't exist"))
-            })
+            ids.get(&n)
+                .copied()
+                .ok_or_else(|| format!("a wire connects to part {n}, which doesn't exist"))
         };
         let from = OutputPin {
             component: lookup(w.from)?,
@@ -222,19 +431,22 @@ pub fn from_json(json: &str) -> Result<Circuit, LoadError> {
             index: w.input,
         };
         if !driven.insert(to) {
-            return Err(LoadError::Invalid(format!(
+            return Err(format!(
                 "input {} of part {} has more than one wire",
                 w.input, w.to
-            )));
+            ));
         }
         circuit
             .connect(Pin::Output(from), Pin::Input(to))
             .map_err(|_| {
-                LoadError::Invalid(format!(
+                format!(
                     "a wire from part {} to input {} of part {} doesn't fit those parts",
                     w.from, w.input, w.to
-                ))
+                )
             })?;
+    }
+    for (id, high) in &chip_states {
+        circuit.restore_chip_state(*id, high);
     }
     circuit.restore_outputs(outputs);
     Ok(circuit)
@@ -641,7 +853,7 @@ mod tests {
             "it is not a Logic Sim circuit file"
         );
         assert!(
-            error(r#"{"format": "logic-sim", "version": 2, "clocks": []}"#)
+            error(r#"{"format": "logic-sim", "version": 3, "clocks": []}"#)
                 .contains("newer version")
         );
 
@@ -690,5 +902,233 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let err = load(&dir.path().join("nope.json")).unwrap_err();
         assert!(matches!(err, LoadError::Io(ref e) if e.kind() == std::io::ErrorKind::NotFound));
+    }
+
+    /// The half adder as a chip, two copies of it, the first one's sum into
+    /// the second one's A, and a lamp on each output of the second.
+    fn chained_half_adders() -> Circuit {
+        let mut c = half_adder();
+        c.replace_with_chip("Half Adder").unwrap();
+        let first = c.components()[0].id;
+        let second = c.add_chip(0, pos2(200.0, 0.0)).unwrap();
+        let cin = c.add(ComponentKind::Switch, pos2(0.0, 200.0));
+        c.set_label(cin, "Cin");
+        let sum = c.add(ComponentKind::Lamp, pos2(400.0, 0.0));
+        let carry = c.add(ComponentKind::Lamp, pos2(400.0, 100.0));
+        let out = |component, index| Pin::Output(OutputPin { component, index });
+        let inp = |component, index| Pin::Input(InputPin { component, index });
+        c.connect(out(first, 0), inp(second, 0)).unwrap();
+        c.connect(out(cin, 0), inp(second, 1)).unwrap();
+        c.connect(out(second, 0), inp(sum, 0)).unwrap();
+        c.connect(out(second, 1), inp(carry, 0)).unwrap();
+        c
+    }
+
+    #[test]
+    fn chips_are_stored_once_and_round_trip() {
+        let c = chained_half_adders();
+        let json = to_json(&c);
+        assert_eq!(
+            json.matches("\"name\": \"Half Adder\"").count(),
+            1,
+            "{json}"
+        );
+        assert_eq!(json.matches("\"kind\": \"chip\"").count(), 2);
+        assert!(json.contains("\"version\": 2"));
+
+        let loaded = from_json(&json).unwrap();
+        assert_eq!(loaded.chips().len(), 1);
+        let def = &loaded.chips()[0];
+        assert_eq!(def.input_names(), ["A", "B"]);
+        assert_eq!(def.output_names(), ["S", "C"]);
+        assert_eq!(
+            loaded
+                .components()
+                .iter()
+                .map(|c| c.label.as_str())
+                .collect::<Vec<_>>(),
+            ["Half Adder", "Half Adder 2", "Cin", "Y1", "Y2"]
+        );
+        assert_eq!(to_json(&loaded), json);
+    }
+
+    #[test]
+    fn files_without_chips_stay_version_one() {
+        let json = to_json(&half_adder());
+        assert!(json.contains("\"version\": 1"));
+        assert!(!json.contains("chips"));
+    }
+
+    #[test]
+    fn a_chip_reopens_holding_the_bit_it_had() {
+        let mut c = Circuit::new();
+        let d = c.add(ComponentKind::Switch, pos2(0.0, 0.0));
+        let clk = c.add(ComponentKind::Clock, pos2(0.0, 100.0));
+        let ff = c.add(ComponentKind::Dff, pos2(100.0, 0.0));
+        let q = c.add(ComponentKind::Lamp, pos2(200.0, 0.0));
+        let out = |component| {
+            Pin::Output(OutputPin {
+                component,
+                index: 0,
+            })
+        };
+        let inp = |component, index| Pin::Input(InputPin { component, index });
+        c.connect(out(d), inp(ff, ComponentKind::DFF_D)).unwrap();
+        c.connect(out(clk), inp(ff, ComponentKind::DFF_CLK))
+            .unwrap();
+        c.connect(out(ff), inp(q, 0)).unwrap();
+        let chip = c.replace_with_chip("Bit").unwrap();
+        let d = c.add(ComponentKind::Switch, pos2(0.0, 0.0));
+        let clk = c.add(ComponentKind::Clock, pos2(0.0, 100.0));
+        c.connect(out(d), inp(chip, 0)).unwrap();
+        c.connect(out(clk), inp(chip, 1)).unwrap();
+        c.set_switch(d, true);
+        c.step_clock(clk);
+        assert!(c.output_value(OutputPin {
+            component: chip,
+            index: 0
+        }));
+        c.set_switch(d, false);
+
+        let loaded = from_json(&to_json(&c)).unwrap();
+        let chip = loaded.components()[0].id;
+        assert!(loaded.output_value(OutputPin {
+            component: chip,
+            index: 0
+        }));
+        assert_eq!(loaded.chip_state(chip), c.chip_state(c.components()[0].id));
+    }
+
+    #[test]
+    fn a_chip_the_file_does_not_define_is_reported() {
+        let json = r#"{"format": "logic-sim", "version": 2,
+            "components": [{"id": 0, "kind": "chip", "x": 0, "y": 0, "chip": "Nope"}],
+            "wires": []}"#;
+        let err = from_json(json).err().unwrap().to_string();
+        assert!(
+            err.contains("Nope") && err.contains("isn't defined"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn a_chip_definition_without_pins_is_reported() {
+        let json = r#"{"format": "logic-sim", "version": 2,
+            "chips": [{"name": "Empty", "components": [], "wires": []}],
+            "components": [], "wires": []}"#;
+        let err = from_json(json).err().unwrap().to_string();
+        assert!(
+            err.contains("Empty") && err.contains("switch or clock"),
+            "{err}"
+        );
+    }
+
+    /// A one-bit register chip "Bit", a chip "Pair" of two in series, and on the
+    /// canvas one Pair wired to a data switch, a clock switch and a lamp.
+    fn pair_project() -> (Circuit, ComponentId) {
+        let out = |component, index| Pin::Output(OutputPin { component, index });
+        let inp = |component, index| Pin::Input(InputPin { component, index });
+        let mut bit = Circuit::new();
+        let d = bit.add(ComponentKind::Switch, pos2(0.0, 0.0));
+        let clk = bit.add(ComponentKind::Clock, pos2(0.0, 100.0));
+        let ff = bit.add(ComponentKind::Dff, pos2(100.0, 0.0));
+        let q = bit.add(ComponentKind::Lamp, pos2(200.0, 0.0));
+        bit.connect(out(d, 0), inp(ff, ComponentKind::DFF_D))
+            .unwrap();
+        bit.connect(out(clk, 0), inp(ff, ComponentKind::DFF_CLK))
+            .unwrap();
+        bit.connect(out(ff, 0), inp(q, 0)).unwrap();
+        bit.define_chip("Bit").unwrap();
+
+        let mut pair = bit.empty_with_chips();
+        let d = pair.add(ComponentKind::Switch, pos2(0.0, 0.0));
+        let clk = pair.add(ComponentKind::Clock, pos2(0.0, 100.0));
+        let first = pair.add_chip(0, pos2(100.0, 0.0)).unwrap();
+        let second = pair.add_chip(0, pos2(200.0, 0.0)).unwrap();
+        let q = pair.add(ComponentKind::Lamp, pos2(300.0, 0.0));
+        pair.connect(out(d, 0), inp(first, 0)).unwrap();
+        pair.connect(out(clk, 0), inp(first, 1)).unwrap();
+        pair.connect(out(clk, 0), inp(second, 1)).unwrap();
+        pair.connect(out(first, 0), inp(second, 0)).unwrap();
+        pair.connect(out(second, 0), inp(q, 0)).unwrap();
+        pair.set_label(clk, "Clk");
+        pair.set_label(q, "Out");
+        pair.replace_with_chip("Pair").unwrap();
+
+        let mut project = pair.empty_with_chips();
+        let chip = project.add_chip(1, pos2(100.0, 0.0)).unwrap();
+        let data = project.add(ComponentKind::Switch, pos2(0.0, 0.0));
+        let clock = project.add(ComponentKind::Switch, pos2(0.0, 100.0));
+        let lamp = project.add(ComponentKind::Lamp, pos2(300.0, 0.0));
+        project.connect(out(data, 0), inp(chip, 0)).unwrap();
+        project.connect(out(clock, 0), inp(chip, 1)).unwrap();
+        project.connect(out(chip, 0), inp(lamp, 0)).unwrap();
+        project.set_switch(data, true);
+        project.set_switch(clock, true);
+        project.set_switch(clock, false);
+        project.set_switch(clock, true);
+        assert!(
+            project.component(lamp).unwrap().value(),
+            "the bit went through both"
+        );
+        (project, chip)
+    }
+
+    #[test]
+    fn chips_inside_chips_are_written_once_each_and_in_reading_order() {
+        let (project, _) = pair_project();
+        let json = to_json(&project);
+        assert!(json.contains("\"version\": 2"));
+        let bit = json.find("\"name\": \"Bit\"").expect(&json);
+        let pair = json.find("\"name\": \"Pair\"").expect(&json);
+        assert!(bit < pair, "a chip comes after the chips it holds");
+        assert_eq!(json.matches("\"name\": \"Bit\"").count(), 1);
+        assert_eq!(
+            json.matches("\"kind\": \"chip\"").count(),
+            3,
+            "two Bits in Pair, one Pair"
+        );
+    }
+
+    #[test]
+    fn chips_inside_chips_reopen_holding_their_bits() {
+        let (project, chip) = pair_project();
+        let json = to_json(&project);
+        let loaded = from_json(&json).unwrap();
+        assert_eq!(loaded.chips().len(), 2);
+        let loaded_chip = loaded
+            .components()
+            .iter()
+            .find(|c| c.kind == ComponentKind::Chip)
+            .unwrap()
+            .id;
+        assert_eq!(loaded.chip_state(loaded_chip), project.chip_state(chip));
+        assert!(
+            loaded
+                .chip_state(loaded_chip)
+                .chips
+                .iter()
+                .any(|(_, s)| s.high.contains(&true)),
+            "the bits inside the inner chips were saved"
+        );
+        let lamp = loaded
+            .components()
+            .iter()
+            .find(|c| c.kind == ComponentKind::Lamp)
+            .unwrap();
+        assert!(lamp.value());
+        assert_eq!(to_json(&loaded), json);
+    }
+
+    #[test]
+    fn a_chip_inside_a_chip_that_the_file_does_not_define_first_is_reported() {
+        let (project, _) = pair_project();
+        let mut value: serde_json::Value = serde_json::from_str(&to_json(&project)).unwrap();
+        value["chips"].as_array_mut().unwrap().reverse();
+        let err = from_json(&value.to_string()).err().unwrap().to_string();
+        assert!(
+            err.contains("Bit") && err.contains("isn't defined"),
+            "{err}"
+        );
     }
 }

@@ -2,7 +2,7 @@
 
 use egui::{Pos2, Rect, Vec2, pos2, vec2};
 
-use crate::circuit::{Component, ComponentKind, InputPin, OutputPin, Pin};
+use crate::circuit::{ChipDef, Component, ComponentKind, InputPin, OutputPin, Pin};
 
 pub const GRID: f32 = 10.0;
 /// Pins sit at the end of a short lead sticking out of the body.
@@ -19,24 +19,35 @@ pub fn body_size(kind: ComponentKind) -> Vec2 {
         ComponentKind::High | ComponentKind::Low => vec2(30.0, 20.0),
         ComponentKind::Dff => vec2(60.0, 60.0),
         ComponentKind::Jk => vec2(60.0, 80.0),
+        ComponentKind::Chip => vec2(60.0, 40.0),
     }
+}
+
+/// The body of a chip made from `def`: tall enough for the pins 20 apart
+/// and wide enough for the pin names on both sides.
+pub fn chip_size(def: &ChipDef) -> Vec2 {
+    let longest = |names: Vec<&str>| names.iter().map(|n| n.chars().count()).max().unwrap_or(0);
+    let names = (longest(def.input_names()) + longest(def.output_names())) as f32;
+    let width = ((names * 8.0 + 24.0) / GRID).ceil() * GRID;
+    let pins = def.input_names().len().max(def.output_names().len()).max(2);
+    vec2(width.max(60.0), 20.0 * pins as f32)
 }
 
 /// A part's body. Gates grow taller with each input beyond two, so the pins
 /// stay 20 apart.
 pub fn body_rect(c: &Component) -> Rect {
-    let mut size = body_size(c.kind);
+    let mut size = c.chip().map_or_else(|| body_size(c.kind), chip_size);
     if c.kind.input_range().end() > &c.kind.input_count() {
         size.y = size.y.max(20.0 * c.input_count() as f32);
     }
     Rect::from_min_size(c.pos, size)
 }
 
-/// Where a switch's, clock's or lamp's name sits, above its body. Gates have no name.
+/// Where a switch's, clock's, lamp's or chip's name sits, above its body. Gates have no name.
 pub fn label_rect(c: &Component) -> Option<Rect> {
     matches!(
         c.kind,
-        ComponentKind::Switch | ComponentKind::Clock | ComponentKind::Lamp
+        ComponentKind::Switch | ComponentKind::Clock | ComponentKind::Lamp | ComponentKind::Chip
     )
     .then(|| {
         let r = body_rect(c);
@@ -62,6 +73,11 @@ pub fn placement_for_center(kind: ComponentKind, p: Pos2) -> Pos2 {
     snap(p - body_size(kind) / 2.0)
 }
 
+/// Like [`placement_for_center`] for a body of any size, such as a chip's.
+pub fn placement_for_size(size: Vec2, p: Pos2) -> Pos2 {
+    snap(p - size / 2.0)
+}
+
 pub fn input_pin_pos(c: &Component, index: usize) -> Pos2 {
     let r = body_rect(c);
     let y = match c.input_count() {
@@ -73,7 +89,10 @@ pub fn input_pin_pos(c: &Component, index: usize) -> Pos2 {
 
 pub fn output_pin_pos(c: &Component, index: usize) -> Pos2 {
     let r = body_rect(c);
-    let y = match c.kind.output_count() {
+    let y = match c.output_count() {
+        _ if c.kind == ComponentKind::Chip && c.output_count() > 1 => {
+            r.top() + 10.0 + 20.0 * index as f32
+        }
         2 => [r.top() + 10.0, r.bottom() - 10.0][index],
         _ => r.center().y,
     };
@@ -119,7 +138,7 @@ pub fn pins(c: &Component) -> impl Iterator<Item = (Pin, Pos2)> + '_ {
         };
         (Pin::Input(pin), input_pin_pos(c, index))
     });
-    let outputs = (0..c.kind.output_count()).map(move |index| {
+    let outputs = (0..c.output_count()).map(move |index| {
         let pin = OutputPin {
             component: c.id,
             index,

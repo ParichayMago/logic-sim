@@ -60,6 +60,8 @@ pub struct Body<'a> {
     pub running: bool,
     /// A clock's run/pause button.
     pub button: Option<Rect>,
+    /// What a chip calls its input pins and its output pins, top to bottom.
+    pub pin_names: Option<(Vec<&'a str>, Vec<&'a str>)>,
 }
 
 pub fn body(painter: &Painter, b: &Body<'_>) {
@@ -186,6 +188,33 @@ pub fn body(painter: &Painter, b: &Body<'_>) {
             if let [q, qn] = *b.output_pins {
                 text(pos2(x1 - 4.0, q.0.y), Align2::RIGHT_CENTER, "Q");
                 text(pos2(x1 - 4.0, qn.0.y), Align2::RIGHT_CENTER, "Q'");
+            }
+        }
+        ComponentKind::Chip => {
+            painter.rect_filled(r, 4.0, BODY);
+            painter.rect_stroke(r, 4.0, stroke, StrokeKind::Inside);
+            let font = FontId::monospace(12.0);
+            let (inputs, outputs) = b
+                .pin_names
+                .as_ref()
+                .map_or((&[][..], &[][..]), |(i, o)| (&i[..], &o[..]));
+            for (&(at, _), name) in b.input_pins.iter().zip(inputs) {
+                painter.text(
+                    pos2(x0 + 4.0, at.y),
+                    Align2::LEFT_CENTER,
+                    name,
+                    font.clone(),
+                    OUTLINE,
+                );
+            }
+            for (&(at, _), name) in b.output_pins.iter().zip(outputs) {
+                painter.text(
+                    pos2(x1 - 4.0, at.y),
+                    Align2::RIGHT_CENTER,
+                    name,
+                    font.clone(),
+                    OUTLINE,
+                );
             }
         }
         ComponentKind::Lamp => {

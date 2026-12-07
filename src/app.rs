@@ -9,7 +9,8 @@ use egui::{
 use egui_file_dialog::{DialogState, FileDialog};
 
 use crate::circuit::{
-    Circuit, ComponentId, ComponentKind, InputPin, OutputPin, Pin, RenameError, Wire,
+    ChipError, ChipUse, Circuit, ComponentId, ComponentKind, InputPin, OutputPin, Pin, RenameError,
+    Wire,
 };
 use crate::draw;
 use crate::export;
@@ -45,6 +46,8 @@ const MAX_EDGES_PER_FRAME: usize = 4;
 pub enum Tool {
     Select,
     Place(ComponentKind),
+    /// Place a copy of chip definition number `n` of the circuit.
+    PlaceChip(usize),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -92,6 +95,39 @@ enum UnsavedChoice {
     Cancel,
 }
 
+/// The box that asks what to call a new chip.
+struct ChipPrompt {
+    name: String,
+    problem: Option<ChipError>,
+    /// Set until the text box has been shown once and given focus.
+    just_started: bool,
+}
+
+/// What the app puts aside, one level at a time, while the inside of a
+/// chip is open for editing: the circuit it was opened from, with the view
+/// and history that go with it.
+struct Outside {
+    circuit: Circuit,
+    history: History,
+    timing: Timing,
+    running: HashSet<ComponentId>,
+    selection: Option<Selection>,
+    pan: Vec2,
+    pending_flips: bool,
+}
+
+/// A chip that is open. The first is open in the circuit saved to the file,
+/// each next one in the one before.
+struct Editing {
+    name: String,
+    /// The revision of the circuit inside as of the last time it was copied
+    /// into the chip's definition.
+    synced: u64,
+    /// Why the circuit inside can't be that chip right now; the copies keep
+    /// their last good version until it can.
+    problem: Option<ChipError>,
+}
+
 struct Rename {
     id: ComponentId,
     text: String,
@@ -118,6 +154,15 @@ pub struct LogicSimApp {
     context: Option<(Option<Hit>, Pos2)>,
     canvas_rect: Rect,
     rename: Option<Rename>,
+    chip_prompt: Option<ChipPrompt>,
+    /// The chip definition whose details are on show: where it is used, and
+    /// whether it can be removed.
+    chip_info: Option<String>,
+    /// While chips are open for editing, the levels above the one on the
+    /// canvas, from the circuit in the file down. `circuit` is then the inside
+    /// of the last chip in `editing`.
+    outside: Vec<Outside>,
+    editing: Vec<Editing>,
 
     /// Clocks that are running by themselves. Not saved and not part of undo:
     /// a file opens with every clock stopped.
@@ -152,6 +197,10 @@ impl Default for LogicSimApp {
             context: None,
             canvas_rect: Rect::NOTHING,
             rename: None,
+            chip_prompt: None,
+            chip_info: None,
+            outside: Vec::new(),
+            editing: Vec::new(),
             running: HashSet::new(),
             clock_hz: DEFAULT_CLOCK_HZ,
             clock_elapsed: 0.0,
@@ -209,6 +258,9 @@ impl LogicSimApp {
         }
 
         egui::Panel::top("toolbar").show(ui, |ui| self.toolbar(ui));
+        if !self.outside.is_empty() {
+            egui::Panel::top("inside").show(ui, |ui| self.inside_bar(ui));
+        }
         egui::Panel::bottom("status").show(ui, |ui| self.status_bar(ui));
         let export = egui::Panel::bottom("timing")
             .resizable(true)
@@ -224,7 +276,10 @@ impl LogicSimApp {
 
         self.file_dialog_ui(ui);
         self.unsaved_prompt_ui(ui);
+        self.chip_prompt_ui(ui);
+        self.chip_info_ui(ui);
         self.error_ui(ui);
+        self.sync_chip();
 
         self.timing.refresh(&self.circuit);
 
@@ -309,13 +364,233 @@ impl LogicSimApp {
         self.path.as_deref()
     }
 
+    /// The circuit that is saved to the file: the one on the canvas, or the
+    /// one the open chips are in.
+    fn document(&self) -> &Circuit {
+        self.outside
+            .first()
+            .map_or(&self.circuit, |outside| &outside.circuit)
+    }
+
     pub fn has_unsaved_changes(&self) -> bool {
-        self.circuit.revision() != self.saved_revision
+        self.document().revision() != self.saved_revision
     }
 
     pub fn title(&self) -> String {
         let star = if self.has_unsaved_changes() { "*" } else { "" };
-        format!("{star}{} \u{2014} Logic Sim", self.file_name())
+        let inside = if self.editing.is_empty() {
+            String::new()
+        } else {
+            format!(" (inside {})", self.inside_path().join(" > "))
+        };
+        format!("{star}{}{inside} \u{2014} Logic Sim", self.file_name())
+    }
+
+    /// The name of the chip whose inside is on the canvas, if one is.
+    pub fn inside_chip(&self) -> Option<&str> {
+        self.editing.last().map(|e| e.name.as_str())
+    }
+
+    /// The chips that are open, the one in the circuit in the file first.
+    pub fn inside_path(&self) -> Vec<&str> {
+        self.editing.iter().map(|e| e.name.as_str()).collect()
+    }
+
+    /// Opens the inside of a chip for editing: the canvas shows the circuit
+    /// it was made from, and every change to it is copied into every chip
+    /// placed from the same definition. Wires outside stay on their pins.
+    /// This works inside a chip too, one level further down, and the level
+    /// left behind is waiting as it was when you come back.
+    /// Returns false if `id` isn't a chip.
+    pub fn enter_chip(&mut self, id: ComponentId) -> bool {
+        if self.drag != Drag::None {
+            return false;
+        }
+        self.finish_rename(true);
+        let Some(name) = self
+            .circuit
+            .component(id)
+            .and_then(|c| c.chip())
+            .map(|d| d.name().to_owned())
+        else {
+            return false;
+        };
+        let Some(inside) = self.circuit.chip_workbench_of(id) else {
+            return false;
+        };
+        self.open_inside(name, inside);
+        true
+    }
+
+    fn open_inside(&mut self, name: String, inside: Circuit) {
+        self.history.record(&self.circuit, self.pending_flips);
+        self.editing.push(Editing {
+            name,
+            synced: inside.revision(),
+            problem: None,
+        });
+        self.outside.push(Outside {
+            history: std::mem::replace(&mut self.history, History::new(&inside)),
+            circuit: std::mem::replace(&mut self.circuit, inside),
+            timing: std::mem::replace(&mut self.timing, Timing::new()),
+            running: std::mem::take(&mut self.running),
+            selection: self.selection.take(),
+            pan: std::mem::replace(&mut self.pan, Vec2::ZERO),
+            pending_flips: std::mem::take(&mut self.pending_flips),
+        });
+        self.context = None;
+        self.tool = Tool::Select;
+    }
+
+    /// Opens the inside of the chip definition called `name` for editing,
+    /// like [`Self::enter_chip`] but without needing a chip of it to be
+    /// placed anywhere. Returns false if there is no such definition.
+    pub fn enter_definition(&mut self, name: &str) -> bool {
+        if self.drag != Drag::None {
+            return false;
+        }
+        self.finish_rename(true);
+        let Some(inside) = self
+            .circuit
+            .chips()
+            .iter()
+            .position(|d| d.name() == name)
+            .and_then(|index| self.circuit.chip_workbench(index))
+        else {
+            return false;
+        };
+        self.open_inside(name.to_owned(), inside);
+        true
+    }
+
+    /// Goes to a chip copy listed by [`Circuit::chip_uses`] and selects it:
+    /// on the canvas if `holder` is `None`, otherwise inside the definition
+    /// of the chip called `holder`, opened as by [`Self::enter_definition`].
+    /// The canvas is moved to show it. Returns false if it isn't there.
+    pub fn go_to_copy(&mut self, holder: Option<&str>, copy: ComponentId) -> bool {
+        if let Some(holder) = holder
+            && !self.enter_definition(holder)
+        {
+            return false;
+        }
+        if self.circuit.component(copy).is_none() {
+            return false;
+        }
+        self.selection = Some(Selection::Component(copy));
+        self.reveal(copy);
+        true
+    }
+
+    /// Pans the canvas so that part `id` is in the middle of it.
+    fn reveal(&mut self, id: ComponentId) {
+        let Some(c) = self.circuit.component(id) else {
+            return;
+        };
+        let size = self.canvas_rect.size();
+        if size.x.is_finite() && size.y.is_finite() {
+            self.pan = size / 2.0 - layout::body_rect(c).center().to_vec2();
+        }
+    }
+
+    /// The circuit at `level`: 0 is the one in the file, and the last is on the canvas.
+    fn level(&self, level: usize) -> &Circuit {
+        match self.outside.get(level) {
+            Some(outside) => &outside.circuit,
+            None => &self.circuit,
+        }
+    }
+
+    /// Copies each open chip's inside into its definition, in every circuit
+    /// above it, when it has changed. The innermost goes first, so that a
+    /// change made there reaches the chip around it before that is copied up.
+    fn sync_chip(&mut self) {
+        for level in (1..=self.editing.len()).rev() {
+            let revision = self.level(level).revision();
+            let editing = &mut self.editing[level - 1];
+            if revision == editing.synced {
+                continue;
+            }
+            editing.synced = revision;
+            editing.problem = None;
+            let (above, rest) = self.outside.split_at_mut(level);
+            let inside = rest.first().map_or(&self.circuit, |o| &o.circuit);
+            for outer in above {
+                if let Err(problem) = outer.circuit.redefine_chip(&editing.name, inside) {
+                    editing.problem = Some(problem);
+                }
+            }
+        }
+    }
+
+    /// Goes back one level: to the circuit the open chip is in. Refused while
+    /// what is inside can't be a chip, for example after its last lamp was deleted.
+    pub fn exit_chip(&mut self) -> Result<(), ChipError> {
+        self.finish_rename(true);
+        self.sync_chip();
+        if let Some(problem) = self.editing.last().and_then(|e| e.problem) {
+            return Err(problem);
+        }
+        self.restore_outside();
+        Ok(())
+    }
+
+    fn restore_outside(&mut self) {
+        let Some(outside) = self.outside.pop() else {
+            return;
+        };
+        self.editing.pop();
+        self.circuit = outside.circuit;
+        self.history = outside.history;
+        self.timing = outside.timing;
+        self.running = outside.running;
+        self.selection = outside.selection;
+        self.pan = outside.pan;
+        self.pending_flips = outside.pending_flips;
+        self.drag = Drag::None;
+        self.context = None;
+        self.tool = Tool::Select;
+        // What changed while away was the chip's own doing; undoing it from
+        // here would only be undone again. The circuit in the file records
+        // the visit as one step instead.
+        if !self.outside.is_empty() {
+            self.history.accept(&self.circuit);
+        }
+    }
+
+    fn inside_bar(&mut self, ui: &mut Ui) {
+        let path: Vec<String> = self.inside_path().iter().map(|n| (*n).to_owned()).collect();
+        let problem = self.editing.last().and_then(|e| e.problem);
+        let Some(name) = path.last() else {
+            return;
+        };
+        let parent = match path.len() {
+            1 => "circuit".to_owned(),
+            n => path[n - 2].clone(),
+        };
+        ui.horizontal(|ui| {
+            if ui
+                .button(format!("Back to {parent}"))
+                .on_hover_text("Leave the chip; every copy of it already has your changes")
+                .clicked()
+                && let Err(problem) = self.exit_chip()
+            {
+                self.error = Some(format!("Can't leave yet. {}", problem.message()));
+            }
+            ui.label(format!(
+                "Circuit > {}. Inside {name}, its switches and clocks are its inputs and \
+                 its lamps its outputs; changes here reach every copy.",
+                path.join(" > ")
+            ));
+            if let Some(problem) = problem {
+                ui.colored_label(
+                    draw::EMPTY_PIN,
+                    format!(
+                        "\u{26a0} {} Copies keep the last good version.",
+                        problem.message()
+                    ),
+                );
+            }
+        });
     }
 
     /// The message currently shown for a failed open or save.
@@ -356,9 +631,9 @@ impl LogicSimApp {
         if path.extension().is_none() {
             path.set_extension("json");
         }
-        match file::save(&self.circuit, &path) {
+        match file::save(self.document(), &path) {
             Ok(()) => {
-                self.saved_revision = self.circuit.revision();
+                self.saved_revision = self.document().revision();
                 self.path = Some(path);
                 true
             }
@@ -402,7 +677,197 @@ impl LogicSimApp {
         self.timing.step(&self.circuit);
     }
 
+    /// Turns the circuit on the canvas into a chip called `name` and leaves one
+    /// copy of it where the circuit was. Its switches and clocks become the
+    /// chip's inputs and its lamps the outputs, with the same names. Place
+    /// more copies from the toolbar. One undo step puts the circuit back.
+    pub fn make_chip(&mut self, name: &str) -> Result<ComponentId, ChipError> {
+        self.finish_rename(true);
+        let id = self.circuit.replace_with_chip(name)?;
+        self.selection = Some(Selection::Component(id));
+        self.drag = Drag::None;
+        self.context = None;
+        self.tool = Tool::Select;
+        Ok(id)
+    }
+
+    /// Shows where the chip definition called `name` is used, with a button to
+    /// remove it that works only when nothing uses it. Nothing is removed
+    /// before that box has been looked at.
+    pub fn show_chip_info(&mut self, name: &str) {
+        self.finish_rename(true);
+        if self.circuit.chips().iter().any(|d| d.name() == name) {
+            self.chip_info = Some(name.to_owned());
+        }
+    }
+
+    /// Takes a chip definition out of the project, if no chip is placed from
+    /// it, on the canvas or inside another chip. Otherwise nothing changes and
+    /// the places it is used are returned. Only when no chip is open, since
+    /// the project's chips are then the ones on show.
+    pub fn remove_chip_definition(&mut self, name: &str) -> Result<(), Vec<ChipUse>> {
+        if !self.outside.is_empty() {
+            return Err(Vec::new());
+        }
+        self.circuit.remove_chip_definition(name)?;
+        if matches!(self.tool, Tool::PlaceChip(_)) {
+            self.tool = Tool::Select;
+        }
+        Ok(())
+    }
+
+    fn chip_info_ui(&mut self, ui: &Ui) {
+        let Some(name) = self.chip_info.clone() else {
+            return;
+        };
+        let Some(def) = self.circuit.chips().iter().find(|d| d.name() == name) else {
+            self.chip_info = None;
+            return;
+        };
+        let pins = |names: Vec<&str>| names.join(", ");
+        let summary = format!(
+            "Inputs: {}. Outputs: {}.",
+            pins(def.input_names()),
+            pins(def.output_names())
+        );
+        let uses = self.circuit.chip_uses(&name);
+        let mut remove = false;
+        let mut close = false;
+        let mut goto: Option<(Option<String>, ComponentId)> = None;
+        let modal = egui::Modal::new(egui::Id::unique("chip info")).show(ui.ctx(), |ui| {
+            ui.set_max_width(440.0);
+            ui.heading(format!("Chip \u{201c}{name}\u{201d}"));
+            ui.label(summary);
+            ui.add_space(6.0);
+            if uses.is_empty() {
+                ui.label("It isn't used anywhere, so it can be removed.");
+            } else {
+                ui.label("It is used here, so it can't be removed yet. Click a copy to go to it:");
+                for place in &uses {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(match &place.holder {
+                            None => "On the canvas:".to_owned(),
+                            Some(holder) => format!("Inside {holder}:"),
+                        });
+                        for copy in &place.copies {
+                            if ui
+                                .link(&copy.label)
+                                .on_hover_text("Go to this copy and select it")
+                                .clicked()
+                            {
+                                goto = Some((place.holder.clone(), copy.id));
+                            }
+                        }
+                    });
+                    if !place.holder_in_use
+                        && let Some(holder) = &place.holder
+                    {
+                        ui.label(format!(
+                            "{holder} is not used anywhere, so removing it first frees these."
+                        ));
+                    }
+                }
+                ui.label("Delete those copies first, then remove the chip.");
+            }
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                let button = ui.add_enabled(uses.is_empty(), egui::Button::new("Remove chip"));
+                remove = button
+                    .on_disabled_hover_text("Delete the copies listed above first")
+                    .clicked();
+                close = ui.button("Close").clicked();
+            });
+        });
+        if let Some((holder, copy)) = goto {
+            self.chip_info = None;
+            self.go_to_copy(holder.as_deref(), copy);
+        } else if remove {
+            // The list was just shown; this only goes ahead if it is still empty.
+            if self.remove_chip_definition(&name).is_ok() {
+                self.chip_info = None;
+            }
+        } else if close || modal.should_close() {
+            self.chip_info = None;
+        }
+    }
+
+    /// Opens the box that asks for a chip's name.
+    pub fn ask_chip_name(&mut self) {
+        self.finish_rename(true);
+        self.chip_prompt = Some(ChipPrompt {
+            name: "Chip".to_owned(),
+            problem: None,
+            just_started: true,
+        });
+    }
+
+    fn chip_prompt_ui(&mut self, ui: &Ui) {
+        let Some(prompt) = &mut self.chip_prompt else {
+            return;
+        };
+        let mut make = false;
+        let mut cancel = false;
+        let modal = egui::Modal::new(egui::Id::unique("make chip")).show(ui.ctx(), |ui| {
+            ui.set_max_width(380.0);
+            ui.heading("Make chip");
+            ui.label(
+                "The circuit becomes a chip. Its switches and clocks are the inputs and its \
+                 lamps the outputs, under the same names.",
+            );
+            ui.add_space(6.0);
+            let id = egui::Id::unique("chip name");
+            let edit = egui::TextEdit::singleline(&mut prompt.name)
+                .id(id)
+                .char_limit(MAX_NAME_CHARS)
+                .desired_width(f32::INFINITY)
+                .show(ui);
+            edit.response.widget_info(|| {
+                egui::WidgetInfo::labeled(egui::Role::TextInput, true, "Chip name")
+            });
+            if prompt.just_started {
+                prompt.just_started = false;
+                edit.response.request_focus();
+                let mut state = edit.state;
+                state.cursor.set_char_range(Some(
+                    egui::text_selection::CCursorRange::select_all_str(&prompt.name),
+                ));
+                state.store(ui.ctx(), id);
+            }
+            if edit.response.changed() {
+                prompt.problem = None;
+            }
+            if edit.response.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                make = true;
+            }
+            if let Some(problem) = prompt.problem {
+                ui.colored_label(ui.visuals().error_fg_color, problem.message());
+            }
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                make |= ui.button("Make chip").clicked();
+                cancel = ui.button("Cancel").clicked();
+            });
+        });
+        if make {
+            let name = prompt.name.clone();
+            match self.make_chip(&name) {
+                Ok(_) => self.chip_prompt = None,
+                Err(problem) => {
+                    if let Some(prompt) = &mut self.chip_prompt {
+                        prompt.problem = Some(problem);
+                    }
+                }
+            }
+        } else if cancel || modal.should_close() {
+            self.chip_prompt = None;
+        }
+    }
+
     fn reset_view(&mut self) {
+        self.chip_prompt = None;
+        self.chip_info = None;
+        self.outside.clear();
+        self.editing.clear();
         self.timing.reset();
         self.running.clear();
         self.selection = None;
@@ -414,6 +879,8 @@ impl LogicSimApp {
 
     fn modal_open(&self) -> bool {
         self.unsaved_prompt.is_some()
+            || self.chip_prompt.is_some()
+            || self.chip_info.is_some()
             || self.error.is_some()
             || matches!(self.file_dialog.state(), DialogState::Open)
     }
@@ -430,6 +897,9 @@ impl LogicSimApp {
     fn discard(&mut self, action: Discard) {
         match action {
             Discard::New => {
+                while !self.outside.is_empty() {
+                    self.restore_outside();
+                }
                 self.circuit.clear();
                 self.saved_revision = self.circuit.revision();
                 self.path = None;
@@ -603,7 +1073,15 @@ impl LogicSimApp {
         self.finish_rename(true);
         self.history.record(&self.circuit, self.pending_flips);
         self.pending_flips = false;
+        let before = (!self.outside.is_empty()).then(|| self.circuit.clone());
         if step(&mut self.history, &mut self.circuit) {
+            // Undo takes back what was done at this level, not an edit made
+            // to a chip in the meantime: that stays in every copy.
+            if let Some(before) = before
+                && self.circuit.use_definitions_of(&before)
+            {
+                self.history.accept(&self.circuit);
+            }
             self.context = None;
             if self.selection.is_some_and(|s| !self.selection_exists(s)) {
                 self.selection = None;
@@ -756,6 +1234,46 @@ impl LogicSimApp {
         ui.horizontal_wrapped(|ui| {
             ui.menu_button("File", |ui| self.file_menu(ui));
             ui.menu_button("Edit", |ui| self.edit_menu(ui));
+            ui.menu_button("Chip", |ui| {
+                if ui
+                    .add_enabled(
+                        self.outside.is_empty(),
+                        egui::Button::new("Make chip from this circuit\u{2026}"),
+                    )
+                    .on_hover_text(
+                        "Package the circuit on the canvas as a chip with named pins, \
+                         then place more copies of it from the toolbar",
+                    )
+                    .clicked()
+                {
+                    self.ask_chip_name();
+                    ui.close();
+                }
+                let names: Vec<String> = self
+                    .circuit
+                    .chips()
+                    .iter()
+                    .map(|d| d.name().to_owned())
+                    .collect();
+                if !names.is_empty() {
+                    ui.separator();
+                    ui.label("Where a chip is used, or remove it");
+                }
+                for name in names {
+                    let button = ui.add_enabled(
+                        self.outside.is_empty(),
+                        egui::Button::new(format!("{name}\u{2026}")),
+                    );
+                    if button
+                        .on_hover_text(format!("Where {name} is used, and remove it if it isn't"))
+                        .on_disabled_hover_text("Go back to the circuit first")
+                        .clicked()
+                    {
+                        self.show_chip_info(&name);
+                        ui.close();
+                    }
+                }
+            });
             ui.separator();
             let select = ui
                 .add(egui::Button::selectable(
@@ -780,6 +1298,33 @@ impl LogicSimApp {
                         Tool::Select
                     } else {
                         Tool::Place(kind)
+                    };
+                }
+            }
+            // A chip can't go inside itself, so inside one it isn't offered.
+            let chips: Vec<(usize, String)> = self
+                .circuit
+                .chips()
+                .iter()
+                .enumerate()
+                .filter(|(index, _)| self.circuit.can_place_chip(*index))
+                .map(|(index, d)| (index, d.name().to_owned()))
+                .collect();
+            if !chips.is_empty() {
+                ui.separator();
+            }
+            for (index, name) in chips {
+                let active = self.tool == Tool::PlaceChip(index);
+                let button = ui
+                    .add(egui::Button::selectable(active, &name))
+                    .on_hover_text(format!(
+                        "Click on the canvas to place a {name} chip. Hold Shift to place several."
+                    ));
+                if button.clicked() {
+                    self.tool = if active {
+                        Tool::Select
+                    } else {
+                        Tool::PlaceChip(index)
                     };
                 }
             }
@@ -815,6 +1360,10 @@ impl LogicSimApp {
                     kind.name()
                 ),
                 (_, Drag::Wiring { .. }) => "Release on another pin to connect.".to_owned(),
+                (Tool::PlaceChip(index), _) => format!(
+                    "Click to place a {} chip. Shift-click to place several, Esc to stop.",
+                    self.circuit.chips().get(index).map_or("", |d| d.name())
+                ),
                 _ => "Drag pin to pin to wire · Click a switch to flip it, a clock to step it · \
                       Drag a part to move it, empty space to pan · Right-click or Del to delete"
                     .to_owned(),
@@ -1051,6 +1600,21 @@ impl LogicSimApp {
                         self.tool = Tool::Select;
                     }
                 }
+                Tool::PlaceChip(index) => {
+                    let size = self
+                        .circuit
+                        .chips()
+                        .get(index)
+                        .map(|d| layout::chip_size(d));
+                    let id = size.and_then(|size| {
+                        self.circuit
+                            .add_chip(index, layout::placement_for_size(size, p))
+                    });
+                    self.selection = id.map(Selection::Component);
+                    if id.is_none() || !ui.input(|i| i.modifiers.shift) {
+                        self.tool = Tool::Select;
+                    }
+                }
                 Tool::Select => {
                     self.selection = match hovered {
                         Some(Hit::Body(id)) => {
@@ -1083,6 +1647,14 @@ impl LogicSimApp {
         {
             self.start_rename(id);
         }
+        if response.clicked()
+            && multi_click
+            && self.tool == Tool::Select
+            && let Some(Hit::Body(id)) = hovered
+        {
+            self.enter_chip(id);
+            return;
+        }
 
         if response.secondary_clicked()
             && let Some(p) = response.interact_pointer_pos().map(|p| self.to_canvas(p))
@@ -1114,6 +1686,14 @@ impl LogicSimApp {
                         ui.close();
                     }
                 }
+                if let Hit::Body(id) | Hit::Label(id) = hit
+                    && let Some(chip) = self.circuit.component(id).and_then(|c| c.chip())
+                    && ui.button(format!("Edit inside {}", chip.name())).clicked()
+                {
+                    self.enter_chip(id);
+                    ui.close();
+                    return;
+                }
                 if let Hit::Body(id) | Hit::Pin(Pin::Input(InputPin { component: id, .. })) = hit {
                     self.input_count_menu(ui, id);
                 }
@@ -1144,6 +1724,20 @@ impl LogicSimApp {
                             .circuit
                             .add(kind, layout::placement_for_center(kind, at));
                         self.selection = Some(Selection::Component(id));
+                        self.context = None;
+                    }
+                }
+                for index in 0..self.circuit.chips().len() {
+                    if !self.circuit.can_place_chip(index) {
+                        continue;
+                    }
+                    let def = &self.circuit.chips()[index];
+                    let size = layout::chip_size(def);
+                    if ui.button(def.name()).clicked() {
+                        let id = self
+                            .circuit
+                            .add_chip(index, layout::placement_for_size(size, at));
+                        self.selection = id.map(Selection::Component);
                         self.context = None;
                     }
                 }
@@ -1206,7 +1800,7 @@ impl LogicSimApp {
             (Drag::Wiring { .. }, _, _) | (_, Tool::Select, Some(Hit::Pin(_))) => {
                 CursorIcon::Crosshair
             }
-            (_, Tool::Place(_), _) => CursorIcon::Copy,
+            (_, Tool::Place(_) | Tool::PlaceChip(_), _) => CursorIcon::Copy,
             (_, _, Some(Hit::ClockRun(_))) => CursorIcon::PointingHand,
             (_, _, Some(Hit::Body(id)))
                 if self
@@ -1351,7 +1945,12 @@ impl LogicSimApp {
     fn paint(&self, painter: &Painter, pointer: Option<Pos2>, highlighted_pin: Option<Pin>) {
         let origin = self.origin();
         let rect = self.canvas_rect;
-        painter.rect_filled(rect, 0.0, Color32::from_gray(24));
+        let background = if !self.outside.is_empty() {
+            Color32::from_rgb(22, 28, 40)
+        } else {
+            Color32::from_gray(24)
+        };
+        painter.rect_filled(rect, 0.0, background);
 
         let step = GRID * 2.0;
         let first = |min: f32, offset: f32| min + (offset - min).rem_euclid(step);
@@ -1406,7 +2005,7 @@ impl LogicSimApp {
                     )
                 })
                 .collect();
-            let outputs: Vec<(Pos2, bool)> = (0..c.kind.output_count())
+            let outputs: Vec<(Pos2, bool)> = (0..c.output_count())
                 .map(|index| (layout::output_pin_pos(c, index) + origin, c.output(index)))
                 .collect();
             draw::body(
@@ -1421,6 +2020,7 @@ impl LogicSimApp {
                     selected: self.selection == Some(Selection::Component(c.id)),
                     running: self.running.contains(&c.id),
                     button: layout::clock_button_rect(c).map(|r| r.translate(origin)),
+                    pin_names: c.chip().map(|d| (d.input_names(), d.output_names())),
                 },
             );
             for (pin, at) in layout::pins(c) {
@@ -1437,11 +2037,17 @@ impl LogicSimApp {
             }
         }
 
-        if let (Tool::Place(kind), Some(p)) = (self.tool, pointer) {
-            let ghost = Rect::from_min_size(
-                layout::placement_for_center(kind, p) + origin,
-                layout::body_size(kind),
-            );
+        let ghost_size = match self.tool {
+            Tool::Place(kind) => Some(layout::body_size(kind)),
+            Tool::PlaceChip(index) => self
+                .circuit
+                .chips()
+                .get(index)
+                .map(|d| layout::chip_size(d)),
+            Tool::Select => None,
+        };
+        if let (Some(size), Some(p)) = (ghost_size, pointer) {
+            let ghost = Rect::from_min_size(layout::placement_for_size(size, p) + origin, size);
             painter.rect_stroke(
                 ghost,
                 4.0,
