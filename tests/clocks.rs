@@ -228,3 +228,50 @@ fn flip_flop_has_q_q_bar_and_reset_pins_that_can_be_wired() {
     assert!(!lit(&h, lab.q), "reset clears Q without a clock edge");
     assert!(lit(&h, q_bar));
 }
+
+#[test]
+fn a_wire_from_q_bar_back_to_d_is_drawn_around_the_part_and_can_be_selected() {
+    use logic_sim::app::Selection;
+    use logic_sim::circuit::InputPin;
+
+    let mut h = harness();
+    let ff = place(&mut h, ComponentKind::Dff, pos2(300.0, 200.0));
+    let (from, to) = (
+        pin_at(&h, ff, Pin::Output(ComponentKind::DFF_QN)),
+        pin_at(&h, ff, Pin::Input(ComponentKind::DFF_D)),
+    );
+    drag(&mut h, from, to);
+    assert_eq!(h.state().circuit.wires().len(), 1);
+
+    let circuit = &h.state().circuit;
+    let wire = circuit.wires()[0];
+    let part = circuit.component(ff).unwrap();
+    let path = logic_sim::route::wire_path(
+        layout::output_pin_pos(part, wire.from.index),
+        layout::input_pin_pos(part, wire.to.index),
+        &logic_sim::route::obstacles(circuit.components()),
+    );
+    let body = layout::body_rect(part);
+    assert!(
+        path.windows(2).all(|s| {
+            let mid = s[0].lerp(s[1], 0.5);
+            !body.contains(mid)
+        }),
+        "no part of the wire is hidden behind the flip-flop"
+    );
+
+    // Click the middle of the longest straight run of the drawn wire.
+    let run = path
+        .windows(2)
+        .max_by(|a, b| (a[1] - a[0]).length().total_cmp(&(b[1] - b[0]).length()))
+        .unwrap();
+    let at = h.state().to_screen(run[0].lerp(run[1], 0.5));
+    click_at(&mut h, at);
+    assert_eq!(
+        h.state().selection,
+        Some(Selection::Wire(InputPin {
+            component: ff,
+            index: ComponentKind::DFF_D
+        }))
+    );
+}

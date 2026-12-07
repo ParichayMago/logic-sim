@@ -13,6 +13,7 @@ use crate::draw;
 use crate::file;
 use crate::history::History;
 use crate::layout::{self, GRID, PIN_HIT_RADIUS};
+use crate::route;
 
 const NEW: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::N);
 const OPEN: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::O);
@@ -774,14 +775,13 @@ impl LogicSimApp {
         {
             return Some(Hit::Body(c.id));
         }
+        let obstacles = route::obstacles(self.circuit.components());
         self.circuit
             .wires()
             .iter()
             .rev()
             .find(|w| {
-                let (from, to) = self.wire_ends(w);
-                layout::distance_to_polyline(p, &layout::wire_polyline(from, to))
-                    <= WIRE_HIT_DISTANCE
+                layout::distance_to_polyline(p, &self.wire_path(w, &obstacles)) <= WIRE_HIT_DISTANCE
             })
             .map(|w| Hit::Wire(w.to))
     }
@@ -799,6 +799,12 @@ impl LogicSimApp {
             layout::output_pin_pos(src, wire.from.index),
             layout::input_pin_pos(dst, wire.to.index),
         )
+    }
+
+    /// The points a wire runs through, in canvas coordinates.
+    fn wire_path(&self, wire: &Wire, obstacles: &route::Obstacles) -> Vec<Pos2> {
+        let (from, to) = self.wire_ends(wire);
+        route::wire_path(from, to, obstacles)
     }
 
     fn pin_pos(&self, pin: Pin) -> Option<Pos2> {
@@ -1183,11 +1189,15 @@ impl LogicSimApp {
             y += step;
         }
 
+        let obstacles = route::obstacles(self.circuit.components());
         for w in self.circuit.wires() {
-            let (from, to) = self.wire_ends(w);
-            let curve = layout::wire_curve(from + origin, to + origin);
+            let path: Vec<Pos2> = self
+                .wire_path(w, &obstacles)
+                .into_iter()
+                .map(|p| p + origin)
+                .collect();
             let selected = self.selection == Some(Selection::Wire(w.to));
-            draw::wire(painter, curve, self.circuit.output_value(w.from), selected);
+            draw::wire(painter, &path, self.circuit.output_value(w.from), selected);
         }
 
         if let (Drag::Wiring { from }, Some(p)) = (self.drag, pointer)

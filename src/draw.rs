@@ -1,6 +1,6 @@
 //! Painting components and wires. Everything here takes screen coordinates.
 
-use egui::epaint::{CubicBezierShape, Mesh};
+use egui::epaint::Mesh;
 use egui::{Align2, Color32, FontId, Painter, Pos2, Rect, Shape, Stroke, StrokeKind, pos2, vec2};
 
 use crate::circuit::ComponentKind;
@@ -17,19 +17,15 @@ pub fn level_color(high: bool) -> Color32 {
     if high { HIGH } else { LOW }
 }
 
-pub fn wire(painter: &Painter, curve: [Pos2; 4], high: bool, selected: bool) {
+pub fn wire(painter: &Painter, path: &[Pos2], high: bool, selected: bool) {
     if selected {
-        painter.add(CubicBezierShape::from_points_stroke(
-            curve,
-            false,
-            Color32::TRANSPARENT,
+        painter.add(Shape::line(
+            path.to_vec(),
             Stroke::new(6.0, SELECTED.gamma_multiply(0.6)),
         ));
     }
-    painter.add(CubicBezierShape::from_points_stroke(
-        curve,
-        false,
-        Color32::TRANSPARENT,
+    painter.add(Shape::line(
+        path.to_vec(),
         Stroke::new(if high { 3.0 } else { 2.0 }, level_color(high)),
     ));
 }

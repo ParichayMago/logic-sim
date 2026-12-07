@@ -16,6 +16,11 @@ If the file you name doesn't exist yet, you get an empty canvas and Save writes 
   Right-clicking empty canvas also offers a list of parts to place there.
 - **Wire:** drag from one pin to another, output to input or input to output. Dropping on
   an input that already has a wire replaces it. Unconnected inputs read as 0.
+- **Wire paths:** a wire is a smooth curve when nothing is in its way. If it would pass
+  through a part, including the one it leaves (Q' back to its own D), it is drawn around the
+  parts instead, along horizontal and vertical runs with rounded corners.
+  Wires also keep clear of the pins they don't connect to, so a wire running past a part
+  never looks attached to it.
 - **Flip a switch:** click it. Lamps and wires update immediately; green means 1.
 - **Clock:** click a clock to step it one edge (low to high, or high to low). Click the
   small play button on it to leave it running; click again to stop. Right-click offers
