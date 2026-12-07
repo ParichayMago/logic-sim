@@ -11,12 +11,29 @@ If the file you name doesn't exist yet, you get an empty canvas and Save writes 
 
 ## Using it
 
-- **Place a part:** pick a Switch, Lamp or gate (AND, NAND, OR, NOR, XOR, XNOR, NOT) in the
-  toolbar, then click the canvas. Hold Shift to place several; Esc goes back to Select.
+- **Place a part:** pick a Switch, Clock, Lamp, gate (AND, NAND, OR, NOR, XOR, XNOR, NOT) or D flip-flop
+  in the toolbar, then click the canvas. Hold Shift to place several; Esc goes back to Select.
   Right-clicking empty canvas also offers a list of parts to place there.
 - **Wire:** drag from one pin to another, output to input or input to output. Dropping on
   an input that already has a wire replaces it. Unconnected inputs read as 0.
 - **Flip a switch:** click it. Lamps and wires update immediately; green means 1.
+- **Clock:** click a clock to step it one edge (low to high, or high to low). Click the
+  small play button on it to leave it running; click again to stop. Right-click offers
+  Run/Stop and Step too. The Clock speed slider in the toolbar (0.25 to 10 Hz) sets the
+  pace of all running clocks. Stepping is an edit like flipping a switch (it marks the
+  file changed and can be undone); a running clock is not, and files open with every
+  clock stopped.
+- **D flip-flop:** inputs are D (top), the clock (middle, marked with a triangle) and
+  reset (bottom, R); outputs are Q (top) and Q' (bottom, always the opposite of Q). Q takes
+  the value of D on each rising edge of the clock and holds it otherwise. Reset is
+  asynchronous and active-high: while it is 1, Q is 0 straight away with no clock edge,
+  and clock edges are ignored. Letting go of reset is not an edge. An unconnected reset
+  reads as 0.
+  Flip-flops that see an edge together all sample before any of them changes, so shift
+  registers work whatever order the parts were placed in. Wiring or deleting parts never
+  counts as an edge, only a clock or switch changing level does. For a ripple counter, wire
+  each stage's Q' to its own D and to the next stage's clock, and all the resets to one
+  switch.
 - **Move:** drag a part (it snaps to the grid). Drag empty space to pan.
 - **Delete:** click a part or wire and press Del (or the Delete button), or right-click it.
 - **Undo:** Ctrl+Z undoes, Ctrl+Shift+Z or Ctrl+Y redoes (also in the Edit menu). Every
@@ -32,7 +49,7 @@ If the file you name doesn't exist yet, you get an empty canvas and Save writes 
   Every switch and lamp needs its own name (capitals count), so a name already in use is
   refused and the box stays open until you choose another.
 
-New switches are named A, B, C, … and lamps Y1, Y2, … in the order you place them.
+New switches are named A, B, C, … clocks CLK, CLK2, … and lamps Y1, Y2, … in the order you place them.
 
 The simulation settles the circuit after every change. Feedback loops that settle, such as
 an SR latch built from two NOR gates, hold their state; a loop that never settles (a NOT

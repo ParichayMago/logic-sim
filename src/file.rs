@@ -18,8 +18,14 @@
 //! }
 //! ```
 //!
+//! A `clock` is saved at the level it is at (`on`), and a `dff` (D flip-flop)
+//! keeps the bit it holds, Q, in `output`. Whether a clock is running by
+//! itself is not saved; clocks open stopped.
+//!
 //! Positions are the top-left corner of a part on the canvas. Wire `from` and
-//! `to` are component ids in the file; `input` is which input of `to`.
+//! `to` are component ids in the file; `input` is which input of `to`. A wire
+//! leaves output 0 of `from` unless it has an `output` number: a `dff` has Q
+//! as output 0 and Q' as output 1, and its inputs are D, clock and reset.
 //!
 //! `output` is a gate's output when it was saved. For most gates it follows
 //! from the inputs, but in a feedback loop such as a latch it is the stored
@@ -63,8 +69,14 @@ struct ComponentRecord {
 #[derive(Serialize, Deserialize)]
 struct WireRecord {
     from: u64,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    output: usize,
     to: u64,
     input: usize,
+}
+
+fn is_zero(n: &usize) -> bool {
+    *n == 0
 }
 
 fn is_false(b: &bool) -> bool {
@@ -125,6 +137,7 @@ pub fn to_json(circuit: &Circuit) -> String {
             .iter()
             .map(|w| WireRecord {
                 from: ids[&w.from.component],
+                output: w.from.index,
                 to: ids[&w.to.component],
                 input: w.to.index,
             })
@@ -185,7 +198,7 @@ pub fn from_json(json: &str) -> Result<Circuit, LoadError> {
         };
         let from = OutputPin {
             component: lookup(w.from)?,
-            index: 0,
+            index: w.output,
         };
         let to = InputPin {
             component: lookup(w.to)?,
@@ -303,7 +316,7 @@ mod tests {
         }
         let json = to_json(&c);
         for name in [
-            "switch", "lamp", "and", "nand", "or", "nor", "xor", "xnor", "not",
+            "switch", "clock", "lamp", "and", "nand", "or", "nor", "xor", "xnor", "not", "dff",
         ] {
             assert!(json.contains(&format!("\"kind\": \"{name}\"")), "{name}");
         }
@@ -389,6 +402,100 @@ mod tests {
         let loaded = from_json(&value.to_string()).unwrap();
         let (q, qn) = q_and_qn(&loaded);
         assert!(q != qn);
+    }
+
+    #[test]
+    fn a_flip_flop_reopens_holding_its_bit_with_its_clock_high() {
+        let mut c = Circuit::new();
+        let clk = c.add(ComponentKind::Clock, pos2(0.0, 0.0));
+        let d = c.add(ComponentKind::Switch, pos2(0.0, 100.0));
+        let ff = c.add(ComponentKind::Dff, pos2(100.0, 0.0));
+        let out = |component| {
+            Pin::Output(OutputPin {
+                component,
+                index: 0,
+            })
+        };
+        let inp = |component, index| Pin::Input(InputPin { component, index });
+        c.connect(out(d), inp(ff, ComponentKind::DFF_D)).unwrap();
+        c.connect(out(clk), inp(ff, ComponentKind::DFF_CLK))
+            .unwrap();
+        c.set_switch(d, true);
+        c.step_clock(clk);
+        c.set_switch(d, false);
+        assert!(c.component(ff).unwrap().value());
+
+        let json = to_json(&c);
+        assert!(json.contains("\"kind\": \"clock\""));
+        let mut loaded = from_json(&json).unwrap();
+        let part = |c: &Circuit, kind| c.components().iter().find(|x| x.kind == kind).unwrap().id;
+        let (clk, ff) = (
+            part(&loaded, ComponentKind::Clock),
+            part(&loaded, ComponentKind::Dff),
+        );
+        assert!(loaded.component(clk).unwrap().value(), "clock still high");
+        assert!(
+            loaded.component(ff).unwrap().value(),
+            "the high clock is not an edge that takes D = 0"
+        );
+        loaded.step_clock(clk);
+        loaded.step_clock(clk);
+        assert!(!loaded.component(ff).unwrap().value(), "a real edge does");
+    }
+
+    #[test]
+    fn wires_from_q_bar_and_into_reset_round_trip() {
+        let mut c = Circuit::new();
+        let ff = c.add(ComponentKind::Dff, pos2(100.0, 0.0));
+        let clear = c.add(ComponentKind::Switch, pos2(0.0, 0.0));
+        let lamp = c.add(ComponentKind::Lamp, pos2(200.0, 0.0));
+        let q_bar = Pin::Output(OutputPin {
+            component: ff,
+            index: ComponentKind::DFF_QN,
+        });
+        c.connect(
+            q_bar,
+            Pin::Input(InputPin {
+                component: lamp,
+                index: 0,
+            }),
+        )
+        .unwrap();
+        c.connect(
+            Pin::Output(OutputPin {
+                component: clear,
+                index: 0,
+            }),
+            Pin::Input(InputPin {
+                component: ff,
+                index: ComponentKind::DFF_RESET,
+            }),
+        )
+        .unwrap();
+
+        let json = to_json(&c);
+        assert_eq!(json.matches("\"output\": 1").count(), 1, "{json}");
+        let loaded = from_json(&json).unwrap();
+        let wires: Vec<_> = loaded
+            .wires()
+            .iter()
+            .map(|w| (w.from.index, w.to.index))
+            .collect();
+        assert_eq!(wires, [(1, 0), (0, 2)]);
+        assert!(loaded.component(loaded.components()[2].id).unwrap().value());
+    }
+
+    #[test]
+    fn wire_from_a_missing_output_is_reported() {
+        let json = r#"{"format": "logic-sim", "version": 1,
+            "components": [
+                {"id": 0, "kind": "switch", "x": 0, "y": 0},
+                {"id": 1, "kind": "lamp", "x": 0, "y": 0}],
+            "wires": [{"from": 0, "output": 1, "to": 1, "input": 0}]}"#;
+        assert_eq!(
+            error(json),
+            "the file is damaged: a wire from part 0 to input 0 of part 1 doesn't fit those parts"
+        );
     }
 
     #[test]

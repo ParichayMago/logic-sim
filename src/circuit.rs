@@ -19,12 +19,17 @@ pub enum ComponentKind {
     Nand,
     Nor,
     Xnor,
+    Clock,
+    /// D flip-flop with an asynchronous reset. Inputs are D, the clock and
+    /// reset (high clears Q); outputs are Q and Q'.
+    Dff,
 }
 
 impl ComponentKind {
     /// In toolbar order.
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 11] = [
         Self::Switch,
+        Self::Clock,
         Self::Lamp,
         Self::And,
         Self::Nand,
@@ -33,6 +38,7 @@ impl ComponentKind {
         Self::Xor,
         Self::Xnor,
         Self::Not,
+        Self::Dff,
     ];
 
     pub fn name(self) -> &'static str {
@@ -46,32 +52,52 @@ impl ComponentKind {
             Self::Nand => "NAND",
             Self::Nor => "NOR",
             Self::Xnor => "XNOR",
+            Self::Clock => "Clock",
+            Self::Dff => "D flip-flop",
         }
     }
 
     pub fn input_count(self) -> usize {
         match self {
-            Self::Switch => 0,
+            Self::Switch | Self::Clock => 0,
             Self::Lamp | Self::Not => 1,
             Self::And | Self::Or | Self::Xor | Self::Nand | Self::Nor | Self::Xnor => 2,
+            Self::Dff => 3,
         }
     }
 
+    /// Parts whose output is computed from their inputs (or, for a flip-flop
+    /// or a latch made of gates, remembered), as opposed to set by the user.
     pub fn is_gate(self) -> bool {
-        !matches!(self, Self::Switch | Self::Lamp)
+        !matches!(self, Self::Switch | Self::Lamp | Self::Clock)
     }
+
+    /// Parts the user sets by hand, whose level is saved in `switch_on`.
+    pub fn is_source(self) -> bool {
+        matches!(self, Self::Switch | Self::Clock)
+    }
+
+    /// Pin indices of a flip-flop.
+    pub const DFF_D: usize = 0;
+    pub const DFF_CLK: usize = 1;
+    pub const DFF_RESET: usize = 2;
+    pub const DFF_Q: usize = 0;
+    pub const DFF_QN: usize = 1;
 
     pub fn output_count(self) -> usize {
         match self {
             Self::Lamp => 0,
+            Self::Dff => 2,
             _ => 1,
         }
     }
 
     /// For a lamp the result is whether it is lit; for everything else it is the output.
+    /// A flip-flop's output is never computed here: it changes only on a clock edge.
     fn evaluate(self, inputs: &[bool], switch_on: bool) -> bool {
         match self {
-            Self::Switch => switch_on,
+            Self::Switch | Self::Clock => switch_on,
+            Self::Dff => unreachable!("flip-flops are updated by clock edges"),
             Self::Lamp => inputs[0],
             Self::And => inputs[0] && inputs[1],
             Self::Or => inputs[0] || inputs[1],
@@ -126,15 +152,24 @@ pub struct Component {
     /// Top-left corner of the body, in canvas coordinates.
     pub pos: Pos2,
     pub label: String,
-    /// Only meaningful for switches.
+    /// The level a switch or clock is set to; meaningless for other parts.
     pub switch_on: bool,
-    /// Output level for gates and switches; whether a lamp is lit.
+    /// Output level for gates, flip-flops, switches and clocks; whether a lamp is lit.
     value: bool,
+    /// Where a flip-flop saw its clock input at the last settled state, to
+    /// tell a rising edge from a clock that is merely high.
+    clock_seen: bool,
 }
 
 impl Component {
+    /// The stored or computed level: a flip-flop's Q.
     pub fn value(&self) -> bool {
         self.value
+    }
+
+    /// The level on one of the part's output pins.
+    pub fn output(&self, index: usize) -> bool {
+        self.value ^ (self.kind == ComponentKind::Dff && index == ComponentKind::DFF_QN)
     }
 }
 
@@ -212,9 +247,18 @@ impl Circuit {
         self.next_revision += 1;
     }
 
+    /// A part was flipped, so any clock edge it causes is seen.
     fn changed(&mut self) {
         self.bump_revision();
         self.simulate();
+    }
+
+    /// Parts or wires were added or removed. The circuit settles, but a clock
+    /// input that went high only because of the new wiring is not an edge, so
+    /// building a circuit never makes a flip-flop take a bit by itself.
+    fn rewired(&mut self) {
+        self.bump_revision();
+        self.settle(false);
     }
 
     pub fn add(&mut self, kind: ComponentKind, pos: Pos2) -> ComponentId {
@@ -228,8 +272,9 @@ impl Circuit {
             label,
             switch_on: false,
             value: false,
+            clock_seen: false,
         });
-        self.changed();
+        self.rewired();
         id
     }
 
@@ -243,6 +288,11 @@ impl Circuit {
                 letters.chain(numbered).find(|l| !taken(l)).unwrap()
             }
             ComponentKind::Lamp => (1..).map(|n| format!("Y{n}")).find(|l| !taken(l)).unwrap(),
+            ComponentKind::Clock => ["CLK".to_owned()]
+                .into_iter()
+                .chain((2..).map(|n| format!("CLK{n}")))
+                .find(|l| !taken(l))
+                .unwrap(),
             _ => String::new(),
         }
     }
@@ -298,7 +348,7 @@ impl Circuit {
 
     pub fn set_switch(&mut self, id: ComponentId, on: bool) {
         if let Some(c) = self.component_mut(id)
-            && c.kind == ComponentKind::Switch
+            && c.kind.is_source()
             && c.switch_on != on
         {
             c.switch_on = on;
@@ -310,7 +360,7 @@ impl Circuit {
         self.components.retain(|c| c.id != id);
         self.wires
             .retain(|w| w.from.component != id && w.to.component != id);
-        self.changed();
+        self.rewired();
     }
 
     pub fn clear(&mut self) {
@@ -344,13 +394,13 @@ impl Circuit {
         }
         self.wires.retain(|w| w.to != wire.to);
         self.wires.push(wire);
-        self.changed();
+        self.rewired();
         Ok(wire)
     }
 
     pub fn disconnect(&mut self, to: InputPin) {
         self.wires.retain(|w| w.to != to);
-        self.changed();
+        self.rewired();
     }
 
     pub fn wire_into(&self, to: InputPin) -> Option<Wire> {
@@ -358,8 +408,37 @@ impl Circuit {
     }
 
     pub fn toggle_switch(&mut self, id: ComponentId) {
-        if let Some(on) = self.component(id).map(|c| c.switch_on) {
-            self.set_switch(id, !on);
+        if let Some(c) = self.component(id)
+            && c.kind == ComponentKind::Switch
+        {
+            self.set_switch(id, !c.switch_on);
+        }
+    }
+
+    /// Moves a clock by one edge: low to high, or high to low. The flip counts
+    /// as an edit, like flipping a switch.
+    pub fn step_clock(&mut self, id: ComponentId) {
+        if self.flip_clock(id) {
+            self.changed();
+        }
+    }
+
+    /// Like [`Self::step_clock`], for a clock that is running: the circuit
+    /// follows, but the change is not an edit, so it neither marks the circuit
+    /// as changed since saving nor adds to the undo history.
+    pub fn tick_clock(&mut self, id: ComponentId) {
+        if self.flip_clock(id) {
+            self.simulate();
+        }
+    }
+
+    fn flip_clock(&mut self, id: ComponentId) -> bool {
+        match self.component_mut(id) {
+            Some(c) if c.kind == ComponentKind::Clock => {
+                c.switch_on = !c.switch_on;
+                true
+            }
+            _ => false,
         }
     }
 
@@ -370,12 +449,15 @@ impl Circuit {
     }
 
     pub fn output_value(&self, pin: OutputPin) -> bool {
-        self.component(pin.component).is_some_and(|c| c.value)
+        self.component(pin.component)
+            .is_some_and(|c| c.output(pin.index))
     }
 
     /// Sets gate outputs to remembered values, such as those in a saved file,
-    /// and settles the circuit from there. A latch keeps the bit it was saved
-    /// with; a value its inputs contradict is simply recomputed.
+    /// and settles the circuit from there. A latch or flip-flop keeps the bit
+    /// it was saved with; a value its inputs contradict is simply recomputed.
+    /// Clocks are taken as they are, so a flip-flop reloaded with its clock
+    /// high doesn't see an edge.
     pub fn restore_outputs(&mut self, outputs: impl IntoIterator<Item = (ComponentId, bool)>) {
         for (id, value) in outputs {
             if let Some(c) = self.component_mut(id)
@@ -384,41 +466,102 @@ impl Circuit {
                 c.value = value;
             }
         }
-        self.simulate();
+        self.settle(false);
     }
 
-    /// Settles every value. Components are updated in place, one after another,
-    /// until nothing changes, so cross-coupled latches pick a state instead of
-    /// oscillating. A loop that never settles (a NOT gate feeding itself) stops
-    /// after a bounded number of passes and marks the circuit unstable.
+    /// Settles every value, including the flip-flops that a clock edge
+    /// triggers. See [`Self::settle`].
     pub fn simulate(&mut self) {
+        self.settle(true);
+    }
+
+    /// Alternates between two steps until nothing moves.
+    ///
+    /// 1. Combinational settling. Components are updated in place, one after
+    ///    another, until nothing changes, so cross-coupled latches pick a state
+    ///    instead of oscillating. Flip-flops hold their output meanwhile,
+    ///    except that a high reset clears it at once.
+    /// 2. Clock edges. Every flip-flop whose clock input has risen since the
+    ///    last settled state samples D, all from the same settled state, and
+    ///    then all of them change together. A flip-flop whose reset is high
+    ///    ignores the edge. Flip-flops in a shift register therefore pass on
+    ///    the old bit, whatever order they were placed in.
+    ///    An output that drives another flip-flop's clock (a ripple counter)
+    ///    makes that one trigger in the next round.
+    ///
+    /// With `edges` off, step 2 only notes the clock levels. A loop that never
+    /// settles (a NOT gate feeding itself) stops after a bounded number of
+    /// passes and marks the circuit unstable.
+    fn settle(&mut self, edges: bool) {
         let index: HashMap<ComponentId, usize> = self
             .components
             .iter()
             .enumerate()
             .map(|(i, c)| (c.id, i))
             .collect();
-        let drivers: HashMap<InputPin, usize> = self
+        let drivers: HashMap<InputPin, (usize, usize)> = self
             .wires
             .iter()
-            .map(|w| (w.to, index[&w.from.component]))
+            .map(|w| (w.to, (index[&w.from.component], w.from.index)))
             .collect();
+        let input = |components: &[Component], c: &Component, index: usize| {
+            let pin = InputPin {
+                component: c.id,
+                index,
+            };
+            drivers
+                .get(&pin)
+                .is_some_and(|&(d, output)| components[d].output(output))
+        };
 
         let max_passes = 2 * self.components.len() + 8;
-        let mut inputs = Vec::with_capacity(2);
         self.stable = false;
+        for _ in 0..max_passes {
+            if !self.settle_gates(&input) {
+                return;
+            }
+            let mut triggered = Vec::new();
+            for i in 0..self.components.len() {
+                let c = &self.components[i];
+                if c.kind != ComponentKind::Dff {
+                    continue;
+                }
+                let clock = input(&self.components, c, ComponentKind::DFF_CLK);
+                let reset = input(&self.components, c, ComponentKind::DFF_RESET);
+                if edges && clock && !c.clock_seen && !reset {
+                    triggered.push((i, input(&self.components, c, ComponentKind::DFF_D)));
+                }
+                self.components[i].clock_seen = clock;
+            }
+            if triggered.is_empty() {
+                self.stable = true;
+                return;
+            }
+            for (i, d) in triggered {
+                self.components[i].value = d;
+            }
+        }
+    }
+
+    /// Step 1 of [`Self::settle`]. False if it didn't settle.
+    fn settle_gates(&mut self, input: &impl Fn(&[Component], &Component, usize) -> bool) -> bool {
+        let max_passes = 2 * self.components.len() + 8;
+        let mut inputs = Vec::with_capacity(2);
         for _ in 0..max_passes {
             let mut changed = false;
             for i in 0..self.components.len() {
                 let c = &self.components[i];
+                if c.kind == ComponentKind::Dff {
+                    if c.value && input(&self.components, c, ComponentKind::DFF_RESET) {
+                        self.components[i].value = false;
+                        changed = true;
+                    }
+                    continue;
+                }
                 inputs.clear();
-                inputs.extend((0..c.kind.input_count()).map(|index| {
-                    let pin = InputPin {
-                        component: c.id,
-                        index,
-                    };
-                    drivers.get(&pin).is_some_and(|&d| self.components[d].value)
-                }));
+                inputs.extend(
+                    (0..c.kind.input_count()).map(|index| input(&self.components, c, index)),
+                );
                 let value = c.kind.evaluate(&inputs, c.switch_on);
                 if value != c.value {
                     self.components[i].value = value;
@@ -426,10 +569,10 @@ impl Circuit {
                 }
             }
             if !changed {
-                self.stable = true;
-                break;
+                return true;
             }
         }
+        false
     }
 }
 
@@ -718,6 +861,339 @@ mod tests {
             component: n,
             index: 0,
         });
+        assert!(c.is_stable());
+    }
+
+    /// A clock into a flip-flop's CLK and a switch into D; returns them with the
+    /// flip-flop and a lamp on Q.
+    fn dff_lab() -> (Circuit, [ComponentId; 4]) {
+        let mut c = Circuit::new();
+        let clk = c.add(ComponentKind::Clock, Pos2::ZERO);
+        let d = c.add(ComponentKind::Switch, Pos2::ZERO);
+        let ff = c.add(ComponentKind::Dff, Pos2::ZERO);
+        let q = c.add(ComponentKind::Lamp, Pos2::ZERO);
+        c.connect(output(d), input(ff, ComponentKind::DFF_D))
+            .unwrap();
+        c.connect(output(clk), input(ff, ComponentKind::DFF_CLK))
+            .unwrap();
+        c.connect(output(ff), input(q, 0)).unwrap();
+        (c, [clk, d, ff, q])
+    }
+
+    #[test]
+    fn clock_steps_one_edge_at_a_time() {
+        let mut c = Circuit::new();
+        let clk = c.add(ComponentKind::Clock, Pos2::ZERO);
+        assert_eq!(c.component(clk).unwrap().label, "CLK");
+        let levels: Vec<_> = (0..4)
+            .map(|_| {
+                c.step_clock(clk);
+                c.component(clk).unwrap().value()
+            })
+            .collect();
+        assert_eq!(levels, [true, false, true, false]);
+        let second = c.add(ComponentKind::Clock, Pos2::ZERO);
+        assert_eq!(c.component(second).unwrap().label, "CLK2");
+    }
+
+    #[test]
+    fn stepping_a_clock_is_an_edit_but_ticking_is_not() {
+        let mut c = Circuit::new();
+        let clk = c.add(ComponentKind::Clock, Pos2::ZERO);
+        let r = c.revision();
+        c.step_clock(clk);
+        assert!(c.revision() > r);
+        let r = c.revision();
+        c.tick_clock(clk);
+        assert_eq!(c.revision(), r);
+        assert!(!c.component(clk).unwrap().value(), "the tick did flip it");
+    }
+
+    #[test]
+    fn switches_and_clocks_ignore_each_others_controls() {
+        let mut c = Circuit::new();
+        let sw = c.add(ComponentKind::Switch, Pos2::ZERO);
+        let clk = c.add(ComponentKind::Clock, Pos2::ZERO);
+        c.step_clock(sw);
+        c.tick_clock(sw);
+        c.toggle_switch(clk);
+        assert!(!c.component(sw).unwrap().value());
+        assert!(!c.component(clk).unwrap().value());
+    }
+
+    #[test]
+    fn flip_flop_takes_d_on_the_rising_edge_only() {
+        let (mut c, [clk, d, _ff, q]) = dff_lab();
+        set(&mut c, d, true);
+        assert!(!lit(&c, q), "D alone does nothing");
+        c.step_clock(clk);
+        assert!(lit(&c, q), "rising edge takes D = 1");
+        set(&mut c, d, false);
+        assert!(
+            lit(&c, q),
+            "D changing while the clock is high does nothing"
+        );
+        c.step_clock(clk);
+        assert!(lit(&c, q), "falling edge does nothing");
+        c.step_clock(clk);
+        assert!(!lit(&c, q), "next rising edge takes D = 0");
+        set(&mut c, d, true);
+        c.step_clock(clk);
+        c.step_clock(clk);
+        assert!(lit(&c, q));
+        assert!(c.is_stable());
+    }
+
+    #[test]
+    fn flip_flop_with_a_floating_clock_never_changes() {
+        let mut c = Circuit::new();
+        let d = c.add(ComponentKind::Switch, Pos2::ZERO);
+        let ff = c.add(ComponentKind::Dff, Pos2::ZERO);
+        c.connect(output(d), input(ff, ComponentKind::DFF_D))
+            .unwrap();
+        set(&mut c, d, true);
+        assert!(!c.component(ff).unwrap().value());
+    }
+
+    #[test]
+    fn wiring_a_high_clock_to_a_flip_flop_is_not_an_edge() {
+        let mut c = Circuit::new();
+        let clk = c.add(ComponentKind::Clock, Pos2::ZERO);
+        let d = c.add(ComponentKind::Switch, Pos2::ZERO);
+        let ff = c.add(ComponentKind::Dff, Pos2::ZERO);
+        c.connect(output(d), input(ff, ComponentKind::DFF_D))
+            .unwrap();
+        set(&mut c, d, true);
+        c.step_clock(clk);
+        c.connect(output(clk), input(ff, ComponentKind::DFF_CLK))
+            .unwrap();
+        assert!(!c.component(ff).unwrap().value());
+        c.step_clock(clk);
+        c.step_clock(clk);
+        assert!(c.component(ff).unwrap().value(), "the next real edge works");
+    }
+
+    #[test]
+    fn shift_register_passes_the_old_bit_whatever_the_part_order() {
+        for reversed in [false, true] {
+            let mut c = Circuit::new();
+            let clk = c.add(ComponentKind::Clock, Pos2::ZERO);
+            let d = c.add(ComponentKind::Switch, Pos2::ZERO);
+            let (first, second);
+            if reversed {
+                second = c.add(ComponentKind::Dff, Pos2::ZERO);
+                first = c.add(ComponentKind::Dff, Pos2::ZERO);
+            } else {
+                first = c.add(ComponentKind::Dff, Pos2::ZERO);
+                second = c.add(ComponentKind::Dff, Pos2::ZERO);
+            }
+            c.connect(output(d), input(first, ComponentKind::DFF_D))
+                .unwrap();
+            c.connect(output(first), input(second, ComponentKind::DFF_D))
+                .unwrap();
+            for ff in [first, second] {
+                c.connect(output(clk), input(ff, ComponentKind::DFF_CLK))
+                    .unwrap();
+            }
+            let q = |c: &Circuit| {
+                (
+                    c.component(first).unwrap().value(),
+                    c.component(second).unwrap().value(),
+                )
+            };
+            set(&mut c, d, true);
+            c.step_clock(clk);
+            assert_eq!(q(&c), (true, false), "reversed: {reversed}");
+            c.step_clock(clk);
+            c.step_clock(clk);
+            assert_eq!(q(&c), (true, true), "reversed: {reversed}");
+        }
+    }
+
+    #[test]
+    fn toggle_flip_flop_divides_the_clock_by_two() {
+        // D = NOT Q, so Q toggles on every rising edge.
+        let mut c = Circuit::new();
+        let clk = c.add(ComponentKind::Clock, Pos2::ZERO);
+        let ff = c.add(ComponentKind::Dff, Pos2::ZERO);
+        let n = c.add(ComponentKind::Not, Pos2::ZERO);
+        c.connect(output(ff), input(n, 0)).unwrap();
+        c.connect(output(n), input(ff, ComponentKind::DFF_D))
+            .unwrap();
+        c.connect(output(clk), input(ff, ComponentKind::DFF_CLK))
+            .unwrap();
+        let mut q = Vec::new();
+        for _ in 0..8 {
+            c.step_clock(clk);
+            q.push(c.component(ff).unwrap().value());
+        }
+        assert_eq!(q, [true, true, false, false, true, true, false, false]);
+        assert!(c.is_stable());
+    }
+
+    #[test]
+    fn ripple_counter_counts_in_binary() {
+        // Each stage toggles, and its inverted output clocks the next stage.
+        let mut c = Circuit::new();
+        let clk = c.add(ComponentKind::Clock, Pos2::ZERO);
+        let mut stages = Vec::new();
+        let mut clock_from = clk;
+        for _ in 0..3 {
+            let ff = c.add(ComponentKind::Dff, Pos2::ZERO);
+            let n = c.add(ComponentKind::Not, Pos2::ZERO);
+            c.connect(output(ff), input(n, 0)).unwrap();
+            c.connect(output(n), input(ff, ComponentKind::DFF_D))
+                .unwrap();
+            c.connect(output(clock_from), input(ff, ComponentKind::DFF_CLK))
+                .unwrap();
+            clock_from = n;
+            stages.push(ff);
+        }
+        let count = |c: &Circuit| {
+            stages
+                .iter()
+                .enumerate()
+                .map(|(bit, &ff)| usize::from(c.component(ff).unwrap().value()) << bit)
+                .sum::<usize>()
+        };
+        let mut seen = vec![count(&c)];
+        for _ in 0..8 {
+            c.step_clock(clk);
+            c.step_clock(clk);
+            seen.push(count(&c));
+        }
+        assert_eq!(seen, [0, 1, 2, 3, 4, 5, 6, 7, 0]);
+        assert!(c.is_stable());
+    }
+
+    #[test]
+    fn restored_flip_flop_keeps_its_bit_and_sees_no_edge() {
+        let (mut c, [clk, d, ff, _q]) = dff_lab();
+        set(&mut c, d, true);
+        c.step_clock(clk);
+        set(&mut c, d, false);
+        assert!(c.component(ff).unwrap().value());
+
+        let saved: Vec<_> = c.components().iter().map(|x| (x.id, x.value())).collect();
+        let mut again = c.clone();
+        again.restore_outputs(saved.iter().map(|&(id, _)| (id, false)));
+        assert!(
+            !again.component(ff).unwrap().value(),
+            "restore sets the stored bit; the high clock is not an edge"
+        );
+        again.restore_outputs(saved);
+        assert!(again.component(ff).unwrap().value());
+        again.step_clock(clk);
+        again.step_clock(clk);
+        assert!(!again.component(ff).unwrap().value());
+    }
+
+    fn q(index: usize, component: ComponentId) -> Pin {
+        Pin::Output(OutputPin { component, index })
+    }
+
+    #[test]
+    fn q_bar_is_the_complement_of_q() {
+        let (mut c, [clk, d, ff, _q]) = dff_lab();
+        let qn = c.add(ComponentKind::Lamp, Pos2::ZERO);
+        c.connect(q(ComponentKind::DFF_QN, ff), input(qn, 0))
+            .unwrap();
+        assert!(lit(&c, qn), "Q = 0 so Q' = 1");
+        set(&mut c, d, true);
+        c.step_clock(clk);
+        assert!(c.component(ff).unwrap().value());
+        assert!(!lit(&c, qn));
+        assert!(!c.output_value(OutputPin {
+            component: ff,
+            index: ComponentKind::DFF_QN
+        }));
+        assert_eq!(
+            c.connect(q(2, ff), input(qn, 0)),
+            Err(ConnectError::NoSuchPin)
+        );
+    }
+
+    #[test]
+    fn reset_clears_q_at_once_and_beats_the_clock() {
+        let (mut c, [clk, d, ff, q_lamp]) = dff_lab();
+        let reset = c.add(ComponentKind::Switch, Pos2::ZERO);
+        c.connect(output(reset), input(ff, ComponentKind::DFF_RESET))
+            .unwrap();
+        set(&mut c, d, true);
+        c.step_clock(clk);
+        assert!(lit(&c, q_lamp));
+
+        set(&mut c, reset, true);
+        assert!(!lit(&c, q_lamp), "no clock edge needed");
+        c.step_clock(clk);
+        c.step_clock(clk);
+        assert!(!lit(&c, q_lamp), "edges are ignored while reset is high");
+
+        set(&mut c, reset, false);
+        assert!(!lit(&c, q_lamp), "releasing reset is not an edge");
+        c.step_clock(clk);
+        c.step_clock(clk);
+        assert!(lit(&c, q_lamp), "the next rising edge works again");
+    }
+
+    #[test]
+    fn releasing_reset_while_the_clock_is_high_takes_nothing() {
+        let (mut c, [clk, d, ff, q_lamp]) = dff_lab();
+        let reset = c.add(ComponentKind::Switch, Pos2::ZERO);
+        c.connect(output(reset), input(ff, ComponentKind::DFF_RESET))
+            .unwrap();
+        set(&mut c, reset, true);
+        set(&mut c, d, true);
+        c.step_clock(clk);
+        set(&mut c, reset, false);
+        assert!(!lit(&c, q_lamp));
+    }
+
+    #[test]
+    fn ripple_counter_from_q_bar_counts_and_clears() {
+        // Q' of each stage feeds its own D and the next stage's clock; no gates.
+        let mut c = Circuit::new();
+        let clk = c.add(ComponentKind::Clock, Pos2::ZERO);
+        let clear = c.add(ComponentKind::Switch, Pos2::ZERO);
+        let mut stages = Vec::new();
+        let mut clock_from = q(0, clk);
+        for _ in 0..3 {
+            let ff = c.add(ComponentKind::Dff, Pos2::ZERO);
+            c.connect(
+                q(ComponentKind::DFF_QN, ff),
+                input(ff, ComponentKind::DFF_D),
+            )
+            .unwrap();
+            c.connect(clock_from, input(ff, ComponentKind::DFF_CLK))
+                .unwrap();
+            c.connect(output(clear), input(ff, ComponentKind::DFF_RESET))
+                .unwrap();
+            clock_from = q(ComponentKind::DFF_QN, ff);
+            stages.push(ff);
+        }
+        let count = |c: &Circuit| {
+            stages
+                .iter()
+                .enumerate()
+                .map(|(bit, &ff)| usize::from(c.component(ff).unwrap().value()) << bit)
+                .sum::<usize>()
+        };
+        let mut seen = vec![count(&c)];
+        for _ in 0..5 {
+            c.step_clock(clk);
+            c.step_clock(clk);
+            seen.push(count(&c));
+        }
+        assert_eq!(seen, [0, 1, 2, 3, 4, 5]);
+
+        set(&mut c, clear, true);
+        assert_eq!(count(&c), 0, "cleared without stepping round");
+        set(&mut c, clear, false);
+        for _ in 0..3 {
+            c.step_clock(clk);
+            c.step_clock(clk);
+        }
+        assert_eq!(count(&c), 3, "counting resumes from zero");
         assert!(c.is_stable());
     }
 }

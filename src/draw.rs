@@ -48,8 +48,12 @@ pub struct Body<'a> {
     pub label: &'a str,
     pub value: bool,
     pub input_pins: &'a [(Pos2, bool)],
-    pub output_pin: Option<Pos2>,
+    pub output_pins: &'a [(Pos2, bool)],
     pub selected: bool,
+    /// Whether a clock is running by itself.
+    pub running: bool,
+    /// A clock's run/pause button.
+    pub button: Option<Rect>,
 }
 
 pub fn body(painter: &Painter, b: &Body<'_>) {
@@ -77,8 +81,8 @@ pub fn body(painter: &Painter, b: &Body<'_>) {
     for &(at, high) in b.input_pins {
         lead(at, input_reach, high);
     }
-    if let Some(at) = b.output_pin {
-        lead(at, x1, b.value);
+    for &(at, high) in b.output_pins {
+        lead(at, x1, high);
     }
 
     const BUBBLE: f32 = 4.0;
@@ -132,6 +136,28 @@ pub fn body(painter: &Painter, b: &Body<'_>) {
                 OUTLINE,
             );
         }
+        ComponentKind::Clock => clock_body(painter, b, stroke),
+        ComponentKind::Dff => {
+            painter.rect_filled(r, 2.0, BODY);
+            painter.rect_stroke(r, 2.0, stroke, StrokeKind::Inside);
+            let font = FontId::monospace(12.0);
+            let text = |at: Pos2, align, s: &str| {
+                painter.text(at, align, s, font.clone(), OUTLINE);
+            };
+            if let [d, clk, reset] = *b.input_pins {
+                text(pos2(x0 + 4.0, d.0.y), Align2::LEFT_CENTER, "D");
+                let tip = pos2(x0 + 8.0, clk.0.y);
+                painter.add(Shape::line(
+                    vec![pos2(x0, clk.0.y - 5.0), tip, pos2(x0, clk.0.y + 5.0)],
+                    stroke,
+                ));
+                text(pos2(x0 + 4.0, reset.0.y), Align2::LEFT_CENTER, "R");
+            }
+            if let [q, qn] = *b.output_pins {
+                text(pos2(x1 - 4.0, q.0.y), Align2::RIGHT_CENTER, "Q");
+                text(pos2(x1 - 4.0, qn.0.y), Align2::RIGHT_CENTER, "Q'");
+            }
+        }
         ComponentKind::Lamp => {
             let c = r.center();
             if b.value {
@@ -156,6 +182,60 @@ pub fn body(painter: &Painter, b: &Body<'_>) {
             FontId::proportional(13.0),
             OUTLINE,
         );
+    }
+}
+
+fn clock_body(painter: &Painter, b: &Body<'_>, stroke: Stroke) {
+    let r = b.rect;
+    painter.rect_filled(r, 6.0, BODY);
+    painter.rect_stroke(r, 6.0, stroke, StrokeKind::Inside);
+
+    // A square wave whose last half-period shows the current level.
+    let (x0, y_high, y_low) = (r.left() + 8.0, r.top() + 7.0, r.top() + 19.0);
+    let w = (r.width() - 16.0) / 4.0;
+    let level = |high: bool| if high { y_high } else { y_low };
+    let mut points = vec![pos2(x0, y_low)];
+    for (i, high) in [true, false, true, false].into_iter().enumerate() {
+        let x = x0 + w * i as f32;
+        points.push(pos2(x, level(!high)));
+        points.push(pos2(x, level(high)));
+        points.push(pos2(x + w, level(high)));
+    }
+    painter.add(Shape::line(points, Stroke::new(1.5, LOW)));
+    let marker = pos2(r.right() - 8.0, level(b.value));
+    painter.circle_filled(marker, 3.0, level_color(b.value));
+
+    let Some(button) = b.button else {
+        return;
+    };
+    painter.rect_filled(
+        button,
+        3.0,
+        if b.running {
+            HIGH.gamma_multiply(0.6)
+        } else {
+            LOW
+        },
+    );
+    let c = button.center();
+    if b.running {
+        for dx in [-2.5, 2.5] {
+            painter.rect_filled(
+                Rect::from_center_size(pos2(c.x + dx, c.y), vec2(2.5, 7.0)),
+                0.0,
+                Color32::WHITE,
+            );
+        }
+    } else {
+        painter.add(Shape::convex_polygon(
+            vec![
+                pos2(c.x - 3.0, c.y - 4.0),
+                pos2(c.x + 4.0, c.y),
+                pos2(c.x - 3.0, c.y + 4.0),
+            ],
+            Color32::WHITE,
+            Stroke::NONE,
+        ));
     }
 }
 

@@ -15,6 +15,8 @@ pub fn body_size(kind: ComponentKind) -> Vec2 {
         // Ten wider to make room for the output bubble.
         ComponentKind::Nand | ComponentKind::Nor | ComponentKind::Xnor => vec2(60.0, 40.0),
         ComponentKind::Not | ComponentKind::Switch | ComponentKind::Lamp => vec2(40.0, 40.0),
+        ComponentKind::Clock => vec2(50.0, 40.0),
+        ComponentKind::Dff => vec2(60.0, 60.0),
     }
 }
 
@@ -22,12 +24,24 @@ pub fn body_rect(c: &Component) -> Rect {
     Rect::from_min_size(c.pos, body_size(c.kind))
 }
 
-/// Where a switch's or lamp's name sits, above its body. Gates have no name.
+/// Where a switch's, clock's or lamp's name sits, above its body. Gates have no name.
 pub fn label_rect(c: &Component) -> Option<Rect> {
-    matches!(c.kind, ComponentKind::Switch | ComponentKind::Lamp).then(|| {
+    matches!(
+        c.kind,
+        ComponentKind::Switch | ComponentKind::Clock | ComponentKind::Lamp
+    )
+    .then(|| {
         let r = body_rect(c);
         let width = (c.label.chars().count() as f32 * 8.0 + 8.0).max(30.0);
         Rect::from_center_size(pos2(r.center().x, r.top() - 11.0), vec2(width, 18.0))
+    })
+}
+
+/// The run/pause button on a clock's body.
+pub fn clock_button_rect(c: &Component) -> Option<Rect> {
+    (c.kind == ComponentKind::Clock).then(|| {
+        let r = body_rect(c);
+        Rect::from_center_size(pos2(r.center().x, r.bottom() - 9.0), vec2(24.0, 12.0))
     })
 }
 
@@ -44,14 +58,19 @@ pub fn input_pin_pos(c: &Component, index: usize) -> Pos2 {
     let r = body_rect(c);
     let y = match c.kind.input_count() {
         2 => [r.top() + 10.0, r.bottom() - 10.0][index],
+        3 => [r.top() + 10.0, r.center().y, r.bottom() - 10.0][index],
         _ => r.center().y,
     };
     pos2(r.left() - PIN_LEAD, y)
 }
 
-pub fn output_pin_pos(c: &Component, _index: usize) -> Pos2 {
+pub fn output_pin_pos(c: &Component, index: usize) -> Pos2 {
     let r = body_rect(c);
-    pos2(r.right() + PIN_LEAD, r.center().y)
+    let y = match c.kind.output_count() {
+        2 => [r.top() + 10.0, r.bottom() - 10.0][index],
+        _ => r.center().y,
+    };
+    pos2(r.right() + PIN_LEAD, y)
 }
 
 /// Control points of the curve from an output pin to an input pin.

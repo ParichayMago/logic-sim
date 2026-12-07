@@ -1,4 +1,6 @@
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use egui::{
     Color32, CursorIcon, Key, KeyboardShortcut, Modifiers, Painter, PointerButton, Pos2, Rect,
@@ -6,7 +8,7 @@ use egui::{
 };
 use egui_file_dialog::{DialogState, FileDialog};
 
-use crate::circuit::{Circuit, ComponentId, ComponentKind, InputPin, Pin, RenameError};
+use crate::circuit::{Circuit, ComponentId, ComponentKind, InputPin, Pin, RenameError, Wire};
 use crate::draw;
 use crate::file;
 use crate::history::History;
@@ -27,6 +29,12 @@ const MAX_NAME_CHARS: usize = 24;
 
 const WIRE_HIT_DISTANCE: f32 = 5.0;
 
+/// Speeds a clock can run at, in full cycles (a rising and a falling edge) per second.
+const CLOCK_HZ: std::ops::RangeInclusive<f32> = 0.25..=10.0;
+const DEFAULT_CLOCK_HZ: f32 = 1.0;
+/// Most edges one frame applies, so a stalled window doesn't replay a backlog.
+const MAX_EDGES_PER_FRAME: usize = 4;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tool {
     Select,
@@ -43,8 +51,10 @@ pub enum Selection {
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Hit {
     Pin(Pin),
-    /// The name above a switch or lamp.
+    /// The name above a switch, clock or lamp.
     Label(ComponentId),
+    /// A clock's run/pause button.
+    ClockRun(ComponentId),
     Body(ComponentId),
     Wire(InputPin),
 }
@@ -100,6 +110,13 @@ pub struct LogicSimApp {
     canvas_rect: Rect,
     rename: Option<Rename>,
 
+    /// Clocks that are running by themselves. Not saved and not part of undo:
+    /// a file opens with every clock stopped.
+    running: HashSet<ComponentId>,
+    clock_hz: f32,
+    /// Time since the last edge of the running clocks, in seconds.
+    clock_elapsed: f32,
+
     path: Option<PathBuf>,
     saved_revision: u64,
     file_dialog: FileDialog,
@@ -125,6 +142,9 @@ impl Default for LogicSimApp {
             context: None,
             canvas_rect: Rect::NOTHING,
             rename: None,
+            running: HashSet::new(),
+            clock_hz: DEFAULT_CLOCK_HZ,
+            clock_elapsed: 0.0,
             path: None,
             saved_revision: 0,
             file_dialog: FileDialog::new()
@@ -166,6 +186,12 @@ impl LogicSimApp {
     }
 
     pub fn show(&mut self, ui: &mut Ui) {
+        let dt = ui.input(|i| i.unstable_dt).clamp(0.0, 0.25);
+        self.advance_clocks(dt);
+        if !self.running.is_empty() {
+            ui.ctx().request_repaint_after(Duration::from_millis(16));
+        }
+
         self.handle_close_request(ui);
         if !self.modal_open() {
             self.handle_shortcuts(ui);
@@ -192,6 +218,65 @@ impl LogicSimApp {
         }
         if self.quitting {
             ui.ctx().send_viewport_cmd(ViewportCommand::Close);
+        }
+    }
+
+    pub fn is_running(&self, id: ComponentId) -> bool {
+        self.running.contains(&id)
+    }
+
+    /// Starts or stops a clock. Anything but a clock is ignored.
+    pub fn set_running(&mut self, id: ComponentId, running: bool) {
+        let is_clock = self
+            .circuit
+            .component(id)
+            .is_some_and(|c| c.kind == ComponentKind::Clock);
+        if running && is_clock {
+            if self.running.is_empty() {
+                self.clock_elapsed = 0.0;
+            }
+            self.running.insert(id);
+        } else {
+            self.running.remove(&id);
+        }
+    }
+
+    pub fn clock_hz(&self) -> f32 {
+        self.clock_hz
+    }
+
+    pub fn set_clock_hz(&mut self, hz: f32) {
+        self.clock_hz = hz.clamp(*CLOCK_HZ.start(), *CLOCK_HZ.end());
+    }
+
+    /// Lets `dt` seconds pass for the running clocks. They all change level
+    /// together every half period; each change is one edge.
+    pub fn advance_clocks(&mut self, dt: f32) {
+        self.running
+            .retain(|&id| self.circuit.component(id).is_some());
+        if self.running.is_empty() {
+            self.clock_elapsed = 0.0;
+            return;
+        }
+        let half_period = 0.5 / self.clock_hz;
+        self.clock_elapsed += dt;
+        let mut edges = 0;
+        while self.clock_elapsed >= half_period {
+            self.clock_elapsed -= half_period;
+            if edges < MAX_EDGES_PER_FRAME {
+                edges += 1;
+                // In circuit order, so the result doesn't depend on hashing.
+                let ids: Vec<_> = self
+                    .circuit
+                    .components()
+                    .iter()
+                    .map(|c| c.id)
+                    .filter(|id| self.running.contains(id))
+                    .collect();
+                for id in ids {
+                    self.circuit.tick_clock(id);
+                }
+            }
         }
     }
 
@@ -264,6 +349,7 @@ impl LogicSimApp {
     }
 
     fn reset_view(&mut self) {
+        self.running.clear();
         self.selection = None;
         self.drag = Drag::None;
         self.context = None;
@@ -542,7 +628,7 @@ impl LogicSimApp {
     }
 
     fn toolbar(&mut self, ui: &mut Ui) {
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.menu_button("File", |ui| self.file_menu(ui));
             ui.menu_button("Edit", |ui| self.edit_menu(ui));
             ui.separator();
@@ -573,6 +659,19 @@ impl LogicSimApp {
                 }
             }
             ui.separator();
+            let mut hz = self.clock_hz;
+            ui.label("Clock speed");
+            let speed = ui
+                .add(
+                    egui::Slider::new(&mut hz, CLOCK_HZ)
+                        .logarithmic(true)
+                        .suffix(" Hz"),
+                )
+                .on_hover_text("How fast running clocks go, in full cycles per second");
+            if speed.changed() {
+                self.set_clock_hz(hz);
+            }
+            ui.separator();
             let delete = ui.add_enabled(self.selection.is_some(), egui::Button::new("Delete"));
             if delete
                 .on_hover_text("Delete the selected part or wire (Del)")
@@ -591,7 +690,7 @@ impl LogicSimApp {
                     kind.name()
                 ),
                 (_, Drag::Wiring { .. }) => "Release on another pin to connect.".to_owned(),
-                _ => "Drag pin to pin to wire · Click a switch to flip it · \
+                _ => "Drag pin to pin to wire · Click a switch to flip it, a clock to step it · \
                       Drag a part to move it, empty space to pan · Right-click or Del to delete"
                     .to_owned(),
             };
@@ -616,7 +715,7 @@ impl LogicSimApp {
 
     fn delete(&mut self, hit: Hit) {
         match hit {
-            Hit::Body(id) | Hit::Label(id) => self.circuit.remove(id),
+            Hit::Body(id) | Hit::Label(id) | Hit::ClockRun(id) => self.circuit.remove(id),
             Hit::Pin(pin) => self.circuit.remove(pin.component()),
             Hit::Wire(to) => self.circuit.disconnect(to),
         }
@@ -656,6 +755,15 @@ impl LogicSimApp {
         {
             return Some(Hit::Label(c.id));
         }
+        if let Some(c) = self
+            .circuit
+            .components()
+            .iter()
+            .rev()
+            .find(|c| layout::clock_button_rect(c).is_some_and(|r| r.contains(p)))
+        {
+            return Some(Hit::ClockRun(c.id));
+        }
         // Later components are drawn on top, so they win.
         if let Some(c) = self
             .circuit
@@ -671,22 +779,25 @@ impl LogicSimApp {
             .iter()
             .rev()
             .find(|w| {
-                let (from, to) = self.wire_ends(w.from.component, w.to);
+                let (from, to) = self.wire_ends(w);
                 layout::distance_to_polyline(p, &layout::wire_polyline(from, to))
                     <= WIRE_HIT_DISTANCE
             })
             .map(|w| Hit::Wire(w.to))
     }
 
-    fn wire_ends(&self, from: ComponentId, to: InputPin) -> (Pos2, Pos2) {
-        let src = self.circuit.component(from).expect("wire source exists");
+    fn wire_ends(&self, wire: &Wire) -> (Pos2, Pos2) {
+        let src = self
+            .circuit
+            .component(wire.from.component)
+            .expect("wire source exists");
         let dst = self
             .circuit
-            .component(to.component)
+            .component(wire.to.component)
             .expect("wire target exists");
         (
-            layout::output_pin_pos(src, 0),
-            layout::input_pin_pos(dst, to.index),
+            layout::output_pin_pos(src, wire.from.index),
+            layout::input_pin_pos(dst, wire.to.index),
         )
     }
 
@@ -761,7 +872,7 @@ impl LogicSimApp {
                 .map(|p| self.to_canvas(p));
             self.drag = match start.and_then(|p| Some((p, self.hit(p)?))) {
                 Some((_, Hit::Pin(from))) if self.tool == Tool::Select => Drag::Wiring { from },
-                Some((p, Hit::Body(id) | Hit::Label(id))) => {
+                Some((p, Hit::Body(id) | Hit::Label(id) | Hit::ClockRun(id))) => {
                     let pos = self.circuit.component(id).map_or(p, |c| c.pos);
                     self.selection = Some(Selection::Component(id));
                     Drag::Moving { id, grab: p - pos }
@@ -814,7 +925,12 @@ impl LogicSimApp {
                     self.selection = match hovered {
                         Some(Hit::Body(id)) => {
                             self.circuit.toggle_switch(id);
+                            self.circuit.step_clock(id);
                             self.pending_flips = true;
+                            Some(Selection::Component(id))
+                        }
+                        Some(Hit::ClockRun(id)) => {
+                            self.set_running(id, !self.is_running(id));
                             Some(Selection::Component(id))
                         }
                         Some(Hit::Label(id)) => Some(Selection::Component(id)),
@@ -854,7 +970,24 @@ impl LogicSimApp {
         };
         match hit {
             Some(hit) => {
-                if let Hit::Body(id) | Hit::Label(id) = hit
+                if let Hit::Body(id) | Hit::Label(id) | Hit::ClockRun(id) = hit
+                    && self.is_clock(id)
+                {
+                    let running = self.is_running(id);
+                    let toggle = if running { "Stop clock" } else { "Run clock" };
+                    if ui.button(toggle).clicked() {
+                        self.set_running(id, !running);
+                        self.context = None;
+                        ui.close();
+                    }
+                    if ui.button("Step one edge").clicked() {
+                        self.circuit.step_clock(id);
+                        self.pending_flips = true;
+                        self.context = None;
+                        ui.close();
+                    }
+                }
+                if let Hit::Body(id) | Hit::Label(id) | Hit::ClockRun(id) = hit
                     && self.can_rename(id)
                     && ui.button("Rename\u{2026}").clicked()
                 {
@@ -863,7 +996,7 @@ impl LogicSimApp {
                 }
                 let what = match hit {
                     Hit::Wire(_) => "Delete wire",
-                    Hit::Body(_) | Hit::Label(_) | Hit::Pin(_) => "Delete part",
+                    Hit::Body(_) | Hit::Label(_) | Hit::ClockRun(_) | Hit::Pin(_) => "Delete part",
                 };
                 if ui.button(what).clicked() {
                     self.delete(hit);
@@ -892,11 +1025,12 @@ impl LogicSimApp {
                 CursorIcon::Crosshair
             }
             (_, Tool::Place(_), _) => CursorIcon::Copy,
+            (_, _, Some(Hit::ClockRun(_))) => CursorIcon::PointingHand,
             (_, _, Some(Hit::Body(id)))
                 if self
                     .circuit
                     .component(id)
-                    .is_some_and(|c| c.kind == ComponentKind::Switch) =>
+                    .is_some_and(|c| c.kind.is_source()) =>
             {
                 CursorIcon::PointingHand
             }
@@ -906,6 +1040,12 @@ impl LogicSimApp {
             _ => return,
         };
         ui.ctx().set_cursor_icon(icon);
+    }
+
+    fn is_clock(&self, id: ComponentId) -> bool {
+        self.circuit
+            .component(id)
+            .is_some_and(|c| c.kind == ComponentKind::Clock)
     }
 
     fn can_rename(&self, id: ComponentId) -> bool {
@@ -1044,7 +1184,7 @@ impl LogicSimApp {
         }
 
         for w in self.circuit.wires() {
-            let (from, to) = self.wire_ends(w.from.component, w.to);
+            let (from, to) = self.wire_ends(w);
             let curve = layout::wire_curve(from + origin, to + origin);
             let selected = self.selection == Some(Selection::Wire(w.to));
             draw::wire(painter, curve, self.circuit.output_value(w.from), selected);
@@ -1079,7 +1219,9 @@ impl LogicSimApp {
                     )
                 })
                 .collect();
-            let output = (c.kind.output_count() > 0).then(|| layout::output_pin_pos(c, 0) + origin);
+            let outputs: Vec<(Pos2, bool)> = (0..c.kind.output_count())
+                .map(|index| (layout::output_pin_pos(c, index) + origin, c.output(index)))
+                .collect();
             draw::body(
                 painter,
                 &draw::Body {
@@ -1088,14 +1230,16 @@ impl LogicSimApp {
                     label: &c.label,
                     value: c.value(),
                     input_pins: &inputs,
-                    output_pin: output,
+                    output_pins: &outputs,
                     selected: self.selection == Some(Selection::Component(c.id)),
+                    running: self.running.contains(&c.id),
+                    button: layout::clock_button_rect(c).map(|r| r.translate(origin)),
                 },
             );
             for (pin, at) in layout::pins(c) {
                 let high = match pin {
                     Pin::Input(p) => self.circuit.input_value(p),
-                    Pin::Output(_) => c.value(),
+                    Pin::Output(p) => c.output(p.index),
                 };
                 draw::pin(painter, at + origin, high, highlighted_pin == Some(pin));
             }
