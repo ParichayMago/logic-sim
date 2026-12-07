@@ -59,8 +59,13 @@ If the file you name doesn't exist yet, you get an empty canvas and Save writes 
   newest column is on the right and the diagram moves along as steps arrive. A signal
   picked later starts at the step it was picked; the × beside a row removes it, and Clear
   starts the diagram over from the circuit as it is now. Rewiring or undoing only corrects
-  the newest column. Drag the panel's top edge to make it taller. The diagram isn't saved
-  and empties when you open another circuit or start a new one.
+  the newest column. The diagram isn't saved and empties when you open another circuit or
+  start a new one.
+  To look back, drag the diagram sideways or scroll over it; the view then stays put while
+  new steps arrive, and Latest (or scrolling back to the end) follows the newest step again.
+  Ctrl+scroll, a pinch, or the − and + buttons zoom around the pointer, and Fit zooms so every
+  step is across the panel. Drag the panel's top edge to make it taller; with more rows than
+  fit, use its scroll bar.
 - **Move:** drag a part (it snaps to the grid). Drag empty space to pan.
 - **Delete:** click a part or wire and press Del (or the Delete button), or right-click it.
 - **Undo:** Ctrl+Z undoes, Ctrl+Shift+Z or Ctrl+Y redoes (also in the Edit menu). Every

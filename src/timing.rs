@@ -13,7 +13,10 @@ use crate::circuit::{Circuit, ComponentKind, OutputPin};
 /// Columns kept; older ones are dropped as new ones arrive.
 const MAX_COLUMNS: usize = 2000;
 
-const COLUMN_WIDTH: f32 = 26.0;
+const DEFAULT_COLUMN_WIDTH: f32 = 26.0;
+const MIN_COLUMN_WIDTH: f32 = 2.0;
+const MAX_COLUMN_WIDTH: f32 = 80.0;
+const ZOOM_STEP: f32 = 1.5;
 const ROW_HEIGHT: f32 = 34.0;
 const AXIS_HEIGHT: f32 = 18.0;
 const LABEL_WIDTH: f32 = 150.0;
@@ -25,13 +28,43 @@ struct Trace {
     levels: Vec<Option<bool>>,
 }
 
-#[derive(Default)]
+/// Zoom buttons and the like, applied the next time the diagram is drawn,
+/// when its width is known.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ViewCommand {
+    ZoomIn,
+    ZoomOut,
+    Fit,
+    Latest,
+}
+
 pub struct Timing {
     traces: Vec<Trace>,
     /// Columns recorded since the start, including ones dropped from the front.
     total: usize,
     /// Columns still kept. The first one is step `total - kept`.
     kept: usize,
+    /// Width of one column on screen, in points.
+    column_width: f32,
+    /// The column at the left edge of the plot; fractional while panning.
+    left: f32,
+    /// Whether the newest column stays in view as steps arrive.
+    follow: bool,
+    command: Option<ViewCommand>,
+}
+
+impl Default for Timing {
+    fn default() -> Self {
+        Self {
+            traces: Vec::new(),
+            total: 0,
+            kept: 0,
+            column_width: DEFAULT_COLUMN_WIDTH,
+            left: 0.0,
+            follow: true,
+            command: None,
+        }
+    }
 }
 
 /// The level of a signal now, or `None` if the part or pin doesn't exist.
@@ -108,6 +141,20 @@ impl Timing {
         self.total.saturating_sub(1)
     }
 
+    /// The step at the left edge of the diagram.
+    pub fn first_visible_step(&self) -> f32 {
+        (self.total - self.kept) as f32 + self.left
+    }
+
+    /// Whether the diagram keeps the newest step in view as steps arrive.
+    pub fn following(&self) -> bool {
+        self.follow
+    }
+
+    pub fn column_width(&self) -> f32 {
+        self.column_width
+    }
+
     /// What a signal did, one entry per kept column, oldest first.
     pub fn levels(&self, pin: OutputPin) -> Option<&[Option<bool>]> {
         self.traces
@@ -164,6 +211,7 @@ impl Timing {
         if self.kept > MAX_COLUMNS {
             let drop = self.kept - MAX_COLUMNS;
             self.kept = MAX_COLUMNS;
+            self.left = (self.left - drop as f32).max(0.0);
             for t in &mut self.traces {
                 t.levels.drain(..drop);
             }
@@ -188,6 +236,8 @@ impl Timing {
     pub fn restart(&mut self, circuit: &Circuit) {
         self.total = 0;
         self.kept = 0;
+        self.left = 0.0;
+        self.follow = true;
         let pins = self.signals();
         self.traces.clear();
         for pin in pins {
@@ -229,6 +279,30 @@ impl Timing {
                 self.restart(circuit);
             }
             ui.label(format!("Step {}", self.steps()));
+            ui.separator();
+            let view = |ui: &mut Ui, text: &str, tip: &str, enabled: bool| {
+                ui.add_enabled(enabled, egui::Button::new(text))
+                    .on_hover_text(tip)
+                    .clicked()
+            };
+            if view(ui, "\u{2212}", "Zoom out to see more steps", true) {
+                self.command = Some(ViewCommand::ZoomOut);
+            }
+            if view(ui, "+", "Zoom in", true) {
+                self.command = Some(ViewCommand::ZoomIn);
+            }
+            if view(ui, "Fit", "Zoom so every step fits across", true) {
+                self.command = Some(ViewCommand::Fit);
+            }
+            if view(
+                ui,
+                "Latest",
+                "Jump to the newest step and follow it",
+                !self.follow,
+            ) {
+                self.command = Some(ViewCommand::Latest);
+            }
+            ui.weak("Drag or scroll to look back \u{b7} Ctrl+scroll to zoom");
         });
         if self.traces.is_empty() {
             ui.label(
@@ -239,7 +313,19 @@ impl Timing {
         }
         egui::ScrollArea::vertical()
             .auto_shrink([false, true])
+            .scroll_source(egui::scroll_area::ScrollSource {
+                drag: egui::scroll_area::DragScroll::Never,
+                ..Default::default()
+            })
             .show(ui, |ui| self.diagram(ui, circuit));
+    }
+
+    /// Keeps the pointed-at column where it is while the column width changes.
+    fn zoom(&mut self, factor: f32, anchor: f32) {
+        let width = (self.column_width * factor).clamp(MIN_COLUMN_WIDTH, MAX_COLUMN_WIDTH);
+        let column = self.left + anchor / self.column_width;
+        self.column_width = width;
+        self.left = column - anchor / width;
     }
 
     fn diagram(&mut self, ui: &mut Ui, circuit: &Circuit) {
@@ -247,40 +333,90 @@ impl Timing {
             ui.available_width(),
             AXIS_HEIGHT + self.traces.len() as f32 * ROW_HEIGHT,
         );
-        let (response, painter) = ui.allocate_painter(size, Sense::hover());
+        let (response, painter) = ui.allocate_painter(size, Sense::click_and_drag());
         response
             .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Canvas, true, "Timing diagram"));
         let rect = response.rect;
+        let plot_left = rect.left() + LABEL_WIDTH;
+        let plot_width = (rect.right() - plot_left - 8.0).max(MIN_COLUMN_WIDTH);
+        let top = rect.top() + AXIS_HEIGHT;
+        let bottom = rect.bottom();
+        let kept = self.kept as f32;
+
+        match self.command.take() {
+            Some(ViewCommand::ZoomIn) => self.zoom(ZOOM_STEP, plot_width / 2.0),
+            Some(ViewCommand::ZoomOut) => self.zoom(1.0 / ZOOM_STEP, plot_width / 2.0),
+            Some(ViewCommand::Fit) => {
+                self.column_width = (plot_width / kept).clamp(MIN_COLUMN_WIDTH, MAX_COLUMN_WIDTH);
+                self.follow = true;
+            }
+            Some(ViewCommand::Latest) => self.follow = true,
+            None => {}
+        }
+
+        // The wheel and pinch go to the diagram while the pointer is over it, so
+        // the rows' scroll bar doesn't also move.
+        if response.hovered() {
+            let pointer_x = response
+                .hover_pos()
+                .map_or(plot_width / 2.0, |p| p.x - plot_left);
+            let (scroll, zoom) = ui.input_mut(|i| {
+                let scroll = std::mem::take(&mut i.smooth_scroll_delta);
+                (scroll, i.zoom_delta())
+            });
+            if zoom != 1.0 {
+                self.zoom(zoom, pointer_x.clamp(0.0, plot_width));
+            }
+            let along = scroll.x + scroll.y;
+            if along != 0.0 {
+                self.left -= along / self.column_width;
+                self.follow = false;
+            }
+        }
+        if response.dragged() {
+            self.left -= response.drag_delta().x / self.column_width;
+            self.follow = false;
+        }
+
+        let visible = plot_width / self.column_width;
+        let max_left = (kept - visible).max(0.0);
+        if self.follow {
+            self.left = max_left;
+        }
+        self.left = self.left.clamp(0.0, max_left);
+        self.follow = self.left >= max_left - 1e-3;
+
+        let width = self.column_width;
+        let left = self.left;
+        let x = |column: usize| plot_left + (column as f32 - left) * width;
+        let first_shown = left.floor() as usize;
+        let end_shown = ((left + visible).ceil() as usize + 1).min(self.kept);
+        let first_step = self.total - self.kept;
+
         let visuals = ui.visuals();
         let ink = visuals.text_color();
         let faint = visuals.widgets.noninteractive.bg_stroke.color;
+        let plot_clip = Rect::from_min_max(
+            Pos2::new(plot_left, rect.top()),
+            Pos2::new(plot_left + plot_width + 4.0, bottom),
+        );
+        let plot = painter.with_clip_rect(plot_clip);
 
-        let plot_left = rect.left() + LABEL_WIDTH;
-        let plot_width = (rect.right() - plot_left - 8.0).max(COLUMN_WIDTH);
-        let shown = self.kept.min((plot_width / COLUMN_WIDTH) as usize).max(1);
-        let first_shown = self.kept - shown.min(self.kept);
-        let first_step = self.total - self.kept;
-        let x = |column: usize| plot_left + (column - first_shown) as f32 * COLUMN_WIDTH;
-        let plot_right = x(self.kept);
-        let top = rect.top() + AXIS_HEIGHT;
-        let bottom = rect.bottom();
-
-        let label_every = (36.0 / COLUMN_WIDTH).ceil() as usize;
-        for column in first_shown..self.kept {
+        let label_every = nice_interval(36.0 / width);
+        for column in first_shown..=end_shown.min(self.kept) {
             let step = first_step + column;
             let labelled = step.is_multiple_of(label_every);
-            let line = if labelled {
-                Stroke::new(1.0, faint)
-            } else {
-                Stroke::new(1.0, faint.gamma_multiply(0.4))
-            };
-            painter.vline(x(column), top..=bottom, line);
-            if labelled {
-                painter.text(
-                    Pos2::new(
-                        x(column) + COLUMN_WIDTH / 2.0,
-                        rect.top() + AXIS_HEIGHT / 2.0,
-                    ),
+            if width >= 8.0 || labelled {
+                let strength = if labelled { 1.0 } else { 0.4 };
+                plot.vline(
+                    x(column),
+                    top..=bottom,
+                    Stroke::new(1.0, faint.gamma_multiply(strength)),
+                );
+            }
+            if labelled && column < self.kept {
+                plot.text(
+                    Pos2::new(x(column) + width / 2.0, rect.top() + AXIS_HEIGHT / 2.0),
                     Align2::CENTER_CENTER,
                     step.to_string(),
                     FontId::proportional(11.0),
@@ -288,7 +424,6 @@ impl Timing {
                 );
             }
         }
-        painter.vline(plot_right, top..=bottom, Stroke::new(1.0, faint));
 
         let mut remove = None;
         for (row, trace) in self.traces.iter().enumerate() {
@@ -296,7 +431,7 @@ impl Timing {
             let high_y = y0 + 8.0;
             let low_y = y0 + ROW_HEIGHT - 8.0;
             painter.hline(
-                rect.left()..=plot_right,
+                rect.left()..=(plot_left + plot_width),
                 y0 + ROW_HEIGHT,
                 Stroke::new(1.0, faint.gamma_multiply(0.4)),
             );
@@ -326,20 +461,22 @@ impl Timing {
 
             let y = |level: bool| if level { high_y } else { low_y };
             let stroke = Stroke::new(2.0, ink);
-            let mut previous: Option<bool> = None;
-            for (i, &level) in trace.levels[first_shown..].iter().enumerate() {
+            let mut previous = first_shown
+                .checked_sub(1)
+                .and_then(|column| trace.levels[column]);
+            for (i, &level) in trace.levels[first_shown..end_shown].iter().enumerate() {
                 let column = first_shown + i;
                 if let Some(level) = level {
                     let (a, b) = (x(column), x(column + 1));
                     if let Some(before) = previous
                         && before != level
                     {
-                        painter.line_segment(
+                        plot.line_segment(
                             [Pos2::new(a, y(before)), Pos2::new(a, y(level))],
                             stroke,
                         );
                     }
-                    painter.line_segment([Pos2::new(a, y(level)), Pos2::new(b, y(level))], stroke);
+                    plot.line_segment([Pos2::new(a, y(level)), Pos2::new(b, y(level))], stroke);
                 }
                 previous = level;
             }
@@ -347,6 +484,19 @@ impl Timing {
         if let Some(pin) = remove {
             self.remove(pin);
         }
+    }
+}
+
+/// The smallest of 1, 2, 5, 10, 20, 50, … that is at least `at_least`.
+fn nice_interval(at_least: f32) -> usize {
+    let mut base = 1;
+    loop {
+        for m in [1, 2, 5] {
+            if (base * m) as f32 >= at_least {
+                return base * m;
+            }
+        }
+        base *= 10;
     }
 }
 

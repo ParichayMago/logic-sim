@@ -213,3 +213,110 @@ fn a_new_circuit_starts_with_an_empty_diagram() {
     h.run();
     assert!(h.state().timing.signals().is_empty());
 }
+
+/// A lab with the clock and Q picked and `steps` clock steps recorded.
+fn long_run(steps: usize) -> (H, ToggleLab) {
+    let mut h = harness();
+    let lab = build_toggle_lab(&mut h);
+    h.state_mut().show_in_timing(out(lab.clk, 0));
+    h.state_mut()
+        .show_in_timing(out(lab.ff, ComponentKind::DFF_Q));
+    for _ in 0..steps {
+        h.state_mut().circuit.step_clock(lab.clk);
+        h.state_mut().timing_step();
+    }
+    h.run();
+    (h, lab)
+}
+
+fn diagram_rect(h: &H) -> egui::Rect {
+    h.get_by_role_and_label(egui::accesskit::Role::Canvas, "Timing diagram")
+        .rect()
+}
+
+fn plot_point(h: &H) -> egui::Pos2 {
+    let r = diagram_rect(h);
+    pos2(r.right() - 100.0, r.top() + 30.0)
+}
+
+fn scroll(h: &mut H, at: egui::Pos2, delta: egui::Vec2, modifiers: egui::Modifiers) {
+    h.hover_at(at);
+    h.run();
+    h.event(egui::Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Point,
+        delta,
+        modifiers,
+        phase: egui::TouchPhase::Move,
+        source: egui::MouseWheelSource::Wheel,
+    });
+    // egui spreads a wheel turn over many frames.
+    h.run_steps(60);
+}
+
+#[test]
+fn the_diagram_follows_the_newest_step_until_you_scroll_back() {
+    let (mut h, lab) = long_run(110);
+    assert!(h.state().timing.following());
+    let latest = h.state().timing.first_visible_step();
+    assert!(latest > 60.0, "a long run scrolls off the left: {latest}");
+
+    let at = plot_point(&h);
+    for _ in 0..5 {
+        scroll(&mut h, at, egui::vec2(0.0, 500.0), Default::default());
+    }
+    assert!(!h.state().timing.following());
+    assert_eq!(
+        h.state().timing.first_visible_step(),
+        0.0,
+        "the start of the run is reachable"
+    );
+
+    let at = clock_body(&h, lab.clk);
+    click_at(&mut h, at);
+    assert_eq!(
+        h.state().timing.first_visible_step(),
+        0.0,
+        "new steps don't drag the view away"
+    );
+
+    h.get_by_label("Latest").click();
+    h.run();
+    assert!(h.state().timing.following());
+    assert!(h.state().timing.first_visible_step() > 60.0);
+}
+
+#[test]
+fn dragging_the_diagram_moves_through_time() {
+    let (mut h, _) = long_run(110);
+    let at = plot_point(&h);
+    let before = h.state().timing.first_visible_step();
+    drag(&mut h, at, at + egui::vec2(120.0, 0.0));
+    let after = h.state().timing.first_visible_step();
+    assert!(!h.state().timing.following());
+    assert!(
+        (before - after - 120.0 / h.state().timing.column_width()).abs() < 1.0,
+        "dragging right by 120 points shows earlier steps: {before} -> {after}"
+    );
+}
+
+#[test]
+fn zooming_out_fits_more_steps_across() {
+    let (mut h, _) = long_run(110);
+    let width = h.state().timing.column_width();
+    h.get_by_label("\u{2212}").click();
+    h.run();
+    assert!(h.state().timing.column_width() < width);
+
+    let at = plot_point(&h);
+    scroll(&mut h, at, egui::vec2(0.0, 100.0), egui::Modifiers::COMMAND);
+    h.run();
+    h.get_by_label("Fit").click();
+    h.run();
+    assert_eq!(h.state().timing.first_visible_step(), 0.0);
+    assert!(h.state().timing.following());
+    let plot = diagram_rect(&h).width() - 150.0 - 8.0;
+    assert!(
+        h.state().timing.column_width() * 111.0 <= plot + 0.5,
+        "all 111 columns fit in {plot} points"
+    );
+}

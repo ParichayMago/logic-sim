@@ -380,6 +380,11 @@ impl LogicSimApp {
         self.timing.add(&self.circuit, pin);
     }
 
+    /// Records a step of the timing diagram for a change made straight to the circuit.
+    pub fn timing_step(&mut self) {
+        self.timing.step(&self.circuit);
+    }
+
     fn reset_view(&mut self) {
         self.timing.reset();
         self.running.clear();
