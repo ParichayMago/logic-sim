@@ -320,3 +320,79 @@ fn zooming_out_fits_more_steps_across() {
         "all 111 columns fit in {plot} points"
     );
 }
+
+/// Screen point in the middle of a step's column, after Fit or any other view.
+fn step_point(h: &H, step: usize) -> egui::Pos2 {
+    let r = diagram_rect(h);
+    let t = &h.state().timing;
+    let x = r.left() + 150.0 + (step as f32 - t.first_visible_step() + 0.5) * t.column_width();
+    pos2(x, r.top() + 30.0)
+}
+
+#[test]
+fn two_markers_show_their_steps_levels_and_the_distance() {
+    let (mut h, lab) = long_run(30);
+    h.get_by_label("Fit").click();
+    h.run();
+
+    let at = step_point(&h, 11);
+    click_at(&mut h, at);
+    assert_eq!(h.state().timing.markers(), [Some(11), None]);
+    h.get_by_label_contains("A at step 11").hover();
+    let clk = out(lab.clk, 0);
+    assert_eq!(h.state().timing.level_at(clk, 11), Some(true));
+    assert_eq!(h.state().timing.level_at(clk, 12), Some(false));
+
+    let at = step_point(&h, 18);
+    click_at(&mut h, at);
+    assert_eq!(h.state().timing.markers(), [Some(11), Some(18)]);
+    h.get_by_label_contains("7 steps apart").hover();
+    h.get_by_label_contains("B at step 18").hover();
+}
+
+#[test]
+fn markers_stay_on_their_steps_when_the_view_moves() {
+    let (mut h, _) = long_run(110);
+    h.get_by_label("Fit").click();
+    h.run();
+    let at = step_point(&h, 15);
+    click_at(&mut h, at);
+    h.get_by_label("+").click();
+    h.run();
+    let at = plot_point(&h);
+    drag(&mut h, at, at + egui::vec2(200.0, 0.0));
+    assert_eq!(h.state().timing.markers(), [Some(15), None]);
+}
+
+#[test]
+fn clicking_a_marker_again_removes_it_and_a_third_click_starts_over() {
+    let (mut h, _) = long_run(30);
+    h.get_by_label("Fit").click();
+    h.run();
+    let at = step_point(&h, 5);
+    click_at(&mut h, at);
+    click_at(&mut h, at);
+    assert_eq!(h.state().timing.markers(), [None, None]);
+
+    for step in [5, 9, 20] {
+        let at = step_point(&h, step);
+        click_at(&mut h, at);
+    }
+    assert_eq!(h.state().timing.markers(), [Some(20), None]);
+
+    h.get_by_label("Clear markers").click();
+    h.run();
+    assert_eq!(h.state().timing.markers(), [None, None]);
+}
+
+#[test]
+fn clearing_the_diagram_removes_the_markers() {
+    let (mut h, _) = long_run(10);
+    h.get_by_label("Fit").click();
+    h.run();
+    let at = step_point(&h, 3);
+    click_at(&mut h, at);
+    h.get_by_label("Clear").click();
+    h.run();
+    assert_eq!(h.state().timing.markers(), [None, None]);
+}

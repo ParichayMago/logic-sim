@@ -6,7 +6,7 @@
 //! to the wiring and undo are not steps; they only correct the newest column,
 //! which always shows the circuit as it is now.
 
-use egui::{Align2, FontId, Pos2, Rect, Sense, Stroke, Ui, vec2};
+use egui::{Align2, Color32, FontId, Painter, Pos2, Rect, Sense, Stroke, StrokeKind, Ui, vec2};
 
 use crate::circuit::{Circuit, ComponentKind, OutputPin};
 
@@ -21,6 +21,11 @@ const ROW_HEIGHT: f32 = 34.0;
 const AXIS_HEIGHT: f32 = 18.0;
 const LABEL_WIDTH: f32 = 150.0;
 const REMOVE_SIZE: f32 = 18.0;
+const MARKER_COLORS: [Color32; 2] = [
+    Color32::from_rgb(255, 170, 60),
+    Color32::from_rgb(110, 170, 255),
+];
+const MARKER_NAMES: [&str; 2] = ["A", "B"];
 
 struct Trace {
     pin: OutputPin,
@@ -51,6 +56,8 @@ pub struct Timing {
     /// Whether the newest column stays in view as steps arrive.
     follow: bool,
     command: Option<ViewCommand>,
+    /// Steps the two markers sit on: A is placed first, then B.
+    markers: [Option<usize>; 2],
 }
 
 impl Default for Timing {
@@ -63,6 +70,7 @@ impl Default for Timing {
             left: 0.0,
             follow: true,
             command: None,
+            markers: [None; 2],
         }
     }
 }
@@ -155,6 +163,35 @@ impl Timing {
         self.column_width
     }
 
+    /// The steps the markers A and B sit on, if placed.
+    pub fn markers(&self) -> [Option<usize>; 2] {
+        self.markers
+    }
+
+    /// Clicking a step with no marker places A, then B; a third marker starts over
+    /// with A. Clicking a step that has a marker takes it off.
+    pub fn click_step(&mut self, step: usize) {
+        if let Some(slot) = self.markers.iter_mut().find(|m| **m == Some(step)) {
+            *slot = None;
+        } else if let Some(slot) = self.markers.iter_mut().find(|m| m.is_none()) {
+            *slot = Some(step);
+        } else {
+            self.markers = [Some(step), None];
+        }
+    }
+
+    /// The level of a signal at a step, if it was picked by then and is still kept.
+    pub fn level_at(&self, pin: OutputPin, step: usize) -> Option<bool> {
+        let column = step.checked_sub(self.total - self.kept)?;
+        self.traces
+            .iter()
+            .find(|t| t.pin == pin)?
+            .levels
+            .get(column)
+            .copied()
+            .flatten()
+    }
+
     /// What a signal did, one entry per kept column, oldest first.
     pub fn levels(&self, pin: OutputPin) -> Option<&[Option<bool>]> {
         self.traces
@@ -212,6 +249,12 @@ impl Timing {
             let drop = self.kept - MAX_COLUMNS;
             self.kept = MAX_COLUMNS;
             self.left = (self.left - drop as f32).max(0.0);
+            let first_step = self.total - self.kept;
+            for marker in &mut self.markers {
+                if marker.is_some_and(|step| step < first_step) {
+                    *marker = None;
+                }
+            }
             for t in &mut self.traces {
                 t.levels.drain(..drop);
             }
@@ -238,6 +281,7 @@ impl Timing {
         self.kept = 0;
         self.left = 0.0;
         self.follow = true;
+        self.markers = [None; 2];
         let pins = self.signals();
         self.traces.clear();
         for pin in pins {
@@ -252,7 +296,7 @@ impl Timing {
 
     /// Draws the toolbar and the diagram.
     pub fn ui(&mut self, ui: &mut Ui, circuit: &Circuit) {
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.strong("Timing diagram");
             ui.menu_button("Signals", |ui| {
                 let pins = candidates(circuit);
@@ -302,8 +346,16 @@ impl Timing {
             ) {
                 self.command = Some(ViewCommand::Latest);
             }
-            ui.weak("Drag or scroll to look back \u{b7} Ctrl+scroll to zoom");
+            let markers = ui.add_enabled(
+                self.markers.iter().any(Option::is_some),
+                egui::Button::new("Clear markers"),
+            );
+            if markers.clicked() {
+                self.markers = [None; 2];
+            }
+            ui.weak("Click: marker \u{b7} Drag or scroll: look back \u{b7} Ctrl+scroll: zoom");
         });
+        self.readout(ui, circuit);
         if self.traces.is_empty() {
             ui.label(
                 "Pick signals with Signals above, or right-click a part and choose \
@@ -318,6 +370,41 @@ impl Timing {
                 ..Default::default()
             })
             .show(ui, |ui| self.diagram(ui, circuit));
+    }
+
+    /// The markers' steps, the signals' levels there and the distance between them.
+    fn readout(&self, ui: &mut Ui, circuit: &Circuit) {
+        let [a, b] = self.markers;
+        if a.is_none() && b.is_none() {
+            return;
+        }
+        ui.horizontal_wrapped(|ui| {
+            for (i, step) in self.markers.iter().enumerate() {
+                let Some(step) = *step else {
+                    continue;
+                };
+                let levels: Vec<String> = self
+                    .traces
+                    .iter()
+                    .map(|t| {
+                        let name = signal_name(circuit, t.pin).unwrap_or_default();
+                        format!("{name}={}", level_text(self.level_at(t.pin, step)))
+                    })
+                    .collect();
+                let text = format!("{} at step {step}: {}", MARKER_NAMES[i], levels.join(", "));
+                ui.colored_label(MARKER_COLORS[i], text);
+            }
+            match (a, b) {
+                (Some(a), Some(b)) => {
+                    let apart = a.abs_diff(b);
+                    let unit = if apart == 1 { "step" } else { "steps" };
+                    ui.strong(format!("{apart} {unit} apart"));
+                }
+                _ => {
+                    ui.weak("Click again for a second marker");
+                }
+            }
+        });
     }
 
     /// Keeps the pointed-at column where it is while the column width changes.
@@ -388,6 +475,16 @@ impl Timing {
 
         let width = self.column_width;
         let left = self.left;
+        if response.clicked()
+            && let Some(p) = response.interact_pointer_pos()
+            && p.x >= plot_left
+            && p.x <= plot_left + plot_width
+        {
+            let column = (left + (p.x - plot_left) / width).floor();
+            if column >= 0.0 && (column as usize) < self.kept {
+                self.click_step(self.total - self.kept + column as usize);
+            }
+        }
         let x = |column: usize| plot_left + (column as f32 - left) * width;
         let first_shown = left.floor() as usize;
         let end_shown = ((left + visible).ceil() as usize + 1).min(self.kept);
@@ -396,6 +493,7 @@ impl Timing {
         let visuals = ui.visuals();
         let ink = visuals.text_color();
         let faint = visuals.widgets.noninteractive.bg_stroke.color;
+        let panel = visuals.extreme_bg_color;
         let plot_clip = Rect::from_min_max(
             Pos2::new(plot_left, rect.top()),
             Pos2::new(plot_left + plot_width + 4.0, bottom),
@@ -423,6 +521,23 @@ impl Timing {
                     ink.gamma_multiply(0.7),
                 );
             }
+        }
+
+        let marker_columns: Vec<(usize, usize)> = self
+            .markers
+            .iter()
+            .enumerate()
+            .filter_map(|(i, m)| Some((i, (*m)?.checked_sub(first_step)?)))
+            .filter(|&(_, column)| column < self.kept)
+            .collect();
+        for &(i, column) in &marker_columns {
+            let color = MARKER_COLORS[i];
+            let band = Rect::from_min_max(
+                Pos2::new(x(column), top),
+                Pos2::new(x(column + 1).max(x(column) + 1.0), bottom),
+            );
+            plot.rect_filled(band, 0.0, color.gamma_multiply(0.18));
+            plot.vline(x(column), top..=bottom, Stroke::new(2.0, color));
         }
 
         let mut remove = None;
@@ -481,10 +596,65 @@ impl Timing {
                 previous = level;
             }
         }
+        for &(i, column) in &marker_columns {
+            let color = MARKER_COLORS[i];
+            let step = first_step + column;
+            // Outward from the other marker, so two close markers don't cover each other.
+            let leftmost = self.markers.iter().flatten().any(|&other| other > step);
+            let (edge, align) = if leftmost {
+                (x(column) - 3.0, Align2::RIGHT_CENTER)
+            } else {
+                (
+                    x(column + 1).max(x(column) + 1.0) + 3.0,
+                    Align2::LEFT_CENTER,
+                )
+            };
+            badge(
+                &plot,
+                Pos2::new(edge, rect.top() + AXIS_HEIGHT / 2.0),
+                align,
+                format!("{} {step}", MARKER_NAMES[i]),
+                color,
+                panel,
+            );
+            for (row, trace) in self.traces.iter().enumerate() {
+                let level = trace.levels[column];
+                badge(
+                    &plot,
+                    Pos2::new(edge, top + row as f32 * ROW_HEIGHT + ROW_HEIGHT / 2.0),
+                    align,
+                    level_text(level).to_owned(),
+                    color,
+                    panel,
+                );
+            }
+        }
         if let Some(pin) = remove {
             self.remove(pin);
         }
     }
+}
+
+fn level_text(level: Option<bool>) -> &'static str {
+    match level {
+        Some(true) => "1",
+        Some(false) => "0",
+        None => "\u{2013}",
+    }
+}
+
+/// Small text on a filled, outlined plate so it reads over the waveforms.
+fn badge(painter: &Painter, at: Pos2, align: Align2, text: String, color: Color32, fill: Color32) {
+    let galley = painter.layout_no_wrap(text, FontId::proportional(12.0), color);
+    let rect = align.anchor_size(at, galley.size());
+    painter.rect(
+        rect.expand2(vec2(3.0, 1.0)),
+        3.0,
+        fill,
+        Stroke::new(1.0, color),
+        StrokeKind::Inside,
+    );
+    painter.galley(rect.min, galley, color);
 }
 
 /// The smallest of 1, 2, 5, 10, 20, 50, … that is at least `at_least`.

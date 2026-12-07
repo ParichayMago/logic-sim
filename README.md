@@ -64,7 +64,13 @@ If the file you name doesn't exist yet, you get an empty canvas and Save writes 
   To look back, drag the diagram sideways or scroll over it; the view then stays put while
   new steps arrive, and Latest (or scrolling back to the end) follows the newest step again.
   Ctrl+scroll, a pinch, or the − and + buttons zoom around the pointer, and Fit zooms so every
-  step is across the panel. Drag the panel's top edge to make it taller; with more rows than
+  step is across the panel.
+  To read exact steps, click a column to drop marker A: it highlights that step, shows its
+  number, and prints each signal's level there (in the diagram and in a line above it, so it
+  still reads when the marker is scrolled out of view). A second click drops marker B and the
+  line above says how many steps apart the two are. Click a marker's column again to take it
+  off, click with both placed to start over with a new A, or use Clear markers. Markers stay
+  on their steps while you pan and zoom. Drag the panel's top edge to make it taller; with more rows than
   fit, use its scroll bar.
 - **Move:** drag a part (it snaps to the grid). Drag empty space to pan.
 - **Delete:** click a part or wire and press Del (or the Delete button), or right-click it.
