@@ -21,8 +21,14 @@ pub fn body_size(kind: ComponentKind) -> Vec2 {
     }
 }
 
+/// A part's body. Gates grow taller with each input beyond two, so the pins
+/// stay 20 apart.
 pub fn body_rect(c: &Component) -> Rect {
-    Rect::from_min_size(c.pos, body_size(c.kind))
+    let mut size = body_size(c.kind);
+    if c.kind.input_range().end() > &c.kind.input_count() {
+        size.y = size.y.max(20.0 * c.input_count() as f32);
+    }
+    Rect::from_min_size(c.pos, size)
 }
 
 /// Where a switch's, clock's or lamp's name sits, above its body. Gates have no name.
@@ -57,11 +63,9 @@ pub fn placement_for_center(kind: ComponentKind, p: Pos2) -> Pos2 {
 
 pub fn input_pin_pos(c: &Component, index: usize) -> Pos2 {
     let r = body_rect(c);
-    let y = match c.kind.input_count() {
-        2 => [r.top() + 10.0, r.bottom() - 10.0][index],
-        3 => [r.top() + 10.0, r.center().y, r.bottom() - 10.0][index],
-        4 => r.top() + 10.0 + 20.0 * index as f32,
-        _ => r.center().y,
+    let y = match c.input_count() {
+        1 => r.center().y,
+        _ => r.top() + 10.0 + 20.0 * index as f32,
     };
     pos2(r.left() - PIN_LEAD, y)
 }
@@ -107,7 +111,7 @@ pub fn distance_to_polyline(p: Pos2, line: &[Pos2]) -> f32 {
 }
 
 pub fn pins(c: &Component) -> impl Iterator<Item = (Pin, Pos2)> + '_ {
-    let inputs = (0..c.kind.input_count()).map(move |index| {
+    let inputs = (0..c.input_count()).map(move |index| {
         let pin = InputPin {
             component: c.id,
             index,

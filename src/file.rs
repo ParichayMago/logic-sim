@@ -28,6 +28,10 @@
 //! as output 0 and Q' as output 1, and its inputs are D, clock and reset. A `jk` has
 //! the same outputs and inputs J, clock, K and reset.
 //!
+//! A gate (`and`, `nand`, `or`, `nor`, `xor`, `xnor`) has two inputs unless it has
+//! an `inputs` number, 3 or 4. A `xor` or `xnor` with more than two is high (or,
+//! for `xnor`, low) when an odd number of its inputs are.
+//!
 //! `output` is a gate's output when it was saved. For most gates it follows
 //! from the inputs, but in a feedback loop such as a latch it is the stored
 //! bit, so loading starts from it rather than working it out afresh. Missing
@@ -61,6 +65,8 @@ struct ComponentRecord {
     y: f32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    inputs: Option<usize>,
     #[serde(default, skip_serializing_if = "is_false")]
     on: bool,
     #[serde(default, skip_serializing_if = "is_false")]
@@ -129,6 +135,7 @@ pub fn to_json(circuit: &Circuit) -> String {
                 x: c.pos.x,
                 y: c.pos.y,
                 label: (!c.label.is_empty()).then(|| c.label.clone()),
+                inputs: (c.input_count() != c.kind.input_count()).then(|| c.input_count()),
                 on: c.switch_on,
                 output: c.kind.is_gate() && c.value(),
             })
@@ -177,6 +184,15 @@ pub fn from_json(json: &str) -> Result<Circuit, LoadError> {
             )));
         }
         let id = circuit.add(record.kind, pos2(record.x, record.y));
+        if let Some(n) = record.inputs {
+            if !record.kind.input_range().contains(&n) {
+                return Err(LoadError::Invalid(format!(
+                    "part {} can't have {n} inputs",
+                    record.id
+                )));
+            }
+            circuit.set_input_count(id, n);
+        }
         if let Some(label) = &record.label {
             circuit.set_label(id, label.clone());
         }
@@ -498,6 +514,66 @@ mod tests {
             error(json),
             "the file is damaged: a wire from part 0 to input 0 of part 1 doesn't fit those parts"
         );
+    }
+
+    #[test]
+    fn gates_with_extra_inputs_round_trip() {
+        let mut c = Circuit::new();
+        let sw = c.add(ComponentKind::Switch, pos2(0.0, 0.0));
+        let and = c.add(ComponentKind::And, pos2(100.0, 0.0));
+        c.add(ComponentKind::Xor, pos2(200.0, 0.0));
+        c.set_input_count(and, 4);
+        c.connect(
+            Pin::Output(OutputPin {
+                component: sw,
+                index: 0,
+            }),
+            Pin::Input(InputPin {
+                component: and,
+                index: 3,
+            }),
+        )
+        .unwrap();
+        let json = to_json(&c);
+        assert_eq!(
+            json.matches("\"inputs\"").count(),
+            1,
+            "only gates that differ: {json}"
+        );
+
+        let loaded = from_json(&json).unwrap();
+        let counts: Vec<_> = loaded
+            .components()
+            .iter()
+            .map(|x| x.input_count())
+            .collect();
+        assert_eq!(counts, [0, 4, 2]);
+        assert_eq!(loaded.wires().len(), 1);
+        assert_eq!(loaded.wires()[0].to.index, 3);
+    }
+
+    #[test]
+    fn impossible_input_counts_are_reported() {
+        let with = |kind: &str, n: usize| {
+            format!(
+                r#"{{"format": "logic-sim", "version": 1,
+                    "components": [{{"id": 4, "kind": "{kind}", "x": 0, "y": 0, "inputs": {n}}}],
+                    "wires": []}}"#
+            )
+        };
+        assert_eq!(
+            error(&with("and", 5)),
+            "the file is damaged: part 4 can't have 5 inputs"
+        );
+        assert_eq!(
+            error(&with("and", 1)),
+            "the file is damaged: part 4 can't have 1 inputs"
+        );
+        assert_eq!(
+            error(&with("not", 2)),
+            "the file is damaged: part 4 can't have 2 inputs"
+        );
+        assert!(from_json(&with("nor", 3)).is_ok());
     }
 
     #[test]

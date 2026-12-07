@@ -16,6 +16,11 @@ If the file you name doesn't exist yet, you get an empty canvas and Save writes 
   Right-clicking empty canvas also offers a list of parts to place there.
 - **Wire:** drag from one pin to another, output to input or input to output. Dropping on
   an input that already has a wire replaces it. Unconnected inputs read as 0.
+- **More inputs:** AND, NAND, OR, NOR, XOR and XNOR gates have two inputs when placed. Right-click
+  a gate and choose 3 inputs or 4 inputs (or 2 inputs to go back) from the menu; the gate
+  grows taller to fit the extra pins. Going back to fewer inputs deletes the wires into the
+  pins that disappear. Changing the count is an edit that can be undone. An XOR (or XNOR)
+  with more than two inputs is high (low) when an odd number of inputs are high.
 - **Wire paths:** a wire is a smooth curve when nothing is in its way. If it would pass
   through a part, including the one it leaves (Q' back to its own D), it is drawn around the
   parts instead, along horizontal and vertical runs with rounded corners.

@@ -1,7 +1,9 @@
 //! Painting components and wires. Everything here takes screen coordinates.
 
 use egui::epaint::Mesh;
-use egui::{Align2, Color32, FontId, Painter, Pos2, Rect, Shape, Stroke, StrokeKind, pos2, vec2};
+use egui::{
+    Align2, Color32, FontId, Painter, Pos2, Rect, Shape, Stroke, StrokeKind, Vec2, pos2, vec2,
+};
 
 use crate::circuit::ComponentKind;
 
@@ -67,15 +69,17 @@ pub fn body(painter: &Painter, b: &Body<'_>) {
             Stroke::new(2.0, level_color(high)),
         );
     };
-    let input_reach = match b.kind {
+    let input_reach = |at: Pos2| match b.kind {
+        // Where the curved back edge of the shape is at this height.
         ComponentKind::Or | ComponentKind::Xor | ComponentKind::Nor | ComponentKind::Xnor => {
-            x0 + 6.0
+            let t = ((at.y - y0) / r.height()).clamp(0.0, 1.0);
+            x0 + 2.0 * t * (1.0 - t) * 14.0
         }
         ComponentKind::Lamp => r.center().x - 16.0,
         _ => x0,
     };
     for &(at, high) in b.input_pins {
-        lead(at, input_reach, high);
+        lead(at, input_reach(at), high);
     }
     for &(at, high) in b.output_pins {
         lead(at, x1, high);
@@ -244,9 +248,14 @@ fn clock_body(painter: &Painter, b: &Body<'_>, stroke: Stroke) {
 
 fn and_shape(painter: &Painter, r: Rect, stroke: Stroke) {
     let (x0, x1, y0, y1, ym) = (r.left(), r.right(), r.top(), r.bottom(), r.center().y);
-    let radius = r.height() / 2.0;
+    // A half-ellipse, which is a half-circle for the usual 40 high body and
+    // stays that deep when the body grows taller with more inputs.
+    let (rx, ry) = (
+        (r.height() / 2.0).min(20.0).min(r.width() / 2.0),
+        r.height() / 2.0,
+    );
     let mut points = vec![pos2(x0, y0)];
-    points.extend(arc(pos2(x1 - radius, ym), radius, -90.0, 90.0));
+    points.extend(arc(pos2(x1 - rx, ym), vec2(rx, ry), -90.0, 90.0));
     points.push(pos2(x0, y1));
     filled_outline(painter, points, pos2(x0 + r.width() * 0.4, ym), stroke);
 }
@@ -301,11 +310,11 @@ fn filled_outline(painter: &Painter, points: Vec<Pos2>, center: Pos2, stroke: St
     painter.add(Shape::closed_line(points, stroke));
 }
 
-fn arc(center: Pos2, radius: f32, from_deg: f32, to_deg: f32) -> impl Iterator<Item = Pos2> {
+fn arc(center: Pos2, radius: Vec2, from_deg: f32, to_deg: f32) -> impl Iterator<Item = Pos2> {
     let steps = 24;
     (0..=steps).map(move |i| {
         let a = (from_deg + (to_deg - from_deg) * i as f32 / steps as f32).to_radians();
-        center + radius * vec2(a.cos(), a.sin())
+        center + vec2(radius.x * a.cos(), radius.y * a.sin())
     })
 }
 

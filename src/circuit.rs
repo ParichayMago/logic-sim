@@ -64,6 +64,7 @@ impl ComponentKind {
         }
     }
 
+    /// How many inputs a new part of this kind has.
     pub fn input_count(self) -> usize {
         match self {
             Self::Switch | Self::Clock => 0,
@@ -71,6 +72,15 @@ impl ComponentKind {
             Self::And | Self::Or | Self::Xor | Self::Nand | Self::Nor | Self::Xnor => 2,
             Self::Dff => 3,
             Self::Jk => 4,
+        }
+    }
+
+    /// How many inputs a part of this kind may have. Gates take two to four;
+    /// an XOR with more than two is high when an odd number of inputs are.
+    pub fn input_range(self) -> std::ops::RangeInclusive<usize> {
+        match self {
+            Self::And | Self::Or | Self::Xor | Self::Nand | Self::Nor | Self::Xnor => 2..=4,
+            _ => self.input_count()..=self.input_count(),
         }
     }
 
@@ -126,19 +136,20 @@ impl ComponentKind {
     }
 
     /// For a lamp the result is whether it is lit; for everything else it is the output.
+    /// Gates with more than two inputs combine all of them.
     /// A flip-flop's output is never computed here: it changes only on a clock edge.
     fn evaluate(self, inputs: &[bool], switch_on: bool) -> bool {
         match self {
             Self::Switch | Self::Clock => switch_on,
             Self::Dff | Self::Jk => unreachable!("flip-flops are updated by clock edges"),
             Self::Lamp => inputs[0],
-            Self::And => inputs[0] && inputs[1],
-            Self::Or => inputs[0] || inputs[1],
-            Self::Xor => inputs[0] ^ inputs[1],
+            Self::And => inputs.iter().all(|&i| i),
+            Self::Or => inputs.iter().any(|&i| i),
+            Self::Xor => inputs.iter().filter(|&&i| i).count() % 2 == 1,
             Self::Not => !inputs[0],
-            Self::Nand => !(inputs[0] && inputs[1]),
-            Self::Nor => !(inputs[0] || inputs[1]),
-            Self::Xnor => !(inputs[0] ^ inputs[1]),
+            Self::Nand => !inputs.iter().all(|&i| i),
+            Self::Nor => !inputs.iter().any(|&i| i),
+            Self::Xnor => inputs.iter().filter(|&&i| i).count() % 2 == 0,
         }
     }
 }
@@ -185,6 +196,8 @@ pub struct Component {
     /// Top-left corner of the body, in canvas coordinates.
     pub pos: Pos2,
     pub label: String,
+    /// How many inputs the part has; see [`ComponentKind::input_range`].
+    inputs: usize,
     /// The level a switch or clock is set to; meaningless for other parts.
     pub switch_on: bool,
     /// Output level for gates, flip-flops, switches and clocks; whether a lamp is lit.
@@ -198,6 +211,10 @@ impl Component {
     /// The stored or computed level: a flip-flop's Q.
     pub fn value(&self) -> bool {
         self.value
+    }
+
+    pub fn input_count(&self) -> usize {
+        self.inputs
     }
 
     /// The level on one of the part's output pins.
@@ -303,6 +320,7 @@ impl Circuit {
             kind,
             pos,
             label,
+            inputs: kind.input_count(),
             switch_on: false,
             value: false,
             clock_seen: false,
@@ -389,6 +407,23 @@ impl Circuit {
         }
     }
 
+    /// Gives a gate more or fewer inputs, within [`ComponentKind::input_range`].
+    /// Wires into inputs that no longer exist are removed.
+    pub fn set_input_count(&mut self, id: ComponentId, count: usize) {
+        let Some(c) = self.component_mut(id) else {
+            return;
+        };
+        let range = c.kind.input_range();
+        let count = count.clamp(*range.start(), *range.end());
+        if c.inputs == count {
+            return;
+        }
+        c.inputs = count;
+        self.wires
+            .retain(|w| w.to.component != id || w.to.index < count);
+        self.rewired();
+    }
+
     pub fn remove(&mut self, id: ComponentId) {
         self.components.retain(|c| c.id != id);
         self.wires
@@ -407,7 +442,7 @@ impl Circuit {
             return false;
         };
         match pin {
-            Pin::Input(p) => p.index < c.kind.input_count(),
+            Pin::Input(p) => p.index < c.input_count(),
             Pin::Output(p) => p.index < c.kind.output_count(),
         }
     }
@@ -604,9 +639,7 @@ impl Circuit {
                     continue;
                 }
                 inputs.clear();
-                inputs.extend(
-                    (0..c.kind.input_count()).map(|index| input(&self.components, c, index)),
-                );
+                inputs.extend((0..c.input_count()).map(|index| input(&self.components, c, index)));
                 let value = c.kind.evaluate(&inputs, c.switch_on);
                 if value != c.value {
                     self.components[i].value = value;
@@ -1378,5 +1411,154 @@ mod tests {
             assert_eq!(count(&c), 0);
             assert!(c.is_stable());
         }
+    }
+
+    /// A gate with `n` inputs, each from its own switch, and a lamp on the output.
+    fn wide_gate(kind: ComponentKind, n: usize) -> (Circuit, Vec<ComponentId>, ComponentId) {
+        let mut c = Circuit::new();
+        let g = c.add(kind, Pos2::ZERO);
+        c.set_input_count(g, n);
+        let y = c.add(ComponentKind::Lamp, Pos2::ZERO);
+        c.connect(output(g), input(y, 0)).unwrap();
+        let switches = (0..n)
+            .map(|i| {
+                let s = c.add(ComponentKind::Switch, Pos2::ZERO);
+                c.connect(output(s), input(g, i)).unwrap();
+                s
+            })
+            .collect();
+        (c, switches, y)
+    }
+
+    #[test]
+    fn gates_with_three_and_four_inputs_combine_all_of_them() {
+        let kinds = [
+            ComponentKind::And,
+            ComponentKind::Or,
+            ComponentKind::Xor,
+            ComponentKind::Nand,
+            ComponentKind::Nor,
+            ComponentKind::Xnor,
+        ];
+        for n in [3, 4] {
+            for kind in kinds {
+                let (mut c, switches, y) = wide_gate(kind, n);
+                for row in 0..1usize << n {
+                    for (bit, &s) in switches.iter().enumerate() {
+                        set(&mut c, s, row >> bit & 1 == 1);
+                    }
+                    let ones = row.count_ones() as usize;
+                    let want = match kind {
+                        ComponentKind::And => ones == n,
+                        ComponentKind::Nand => ones != n,
+                        ComponentKind::Or => ones > 0,
+                        ComponentKind::Nor => ones == 0,
+                        ComponentKind::Xor => ones % 2 == 1,
+                        ComponentKind::Xnor => ones.is_multiple_of(2),
+                        _ => unreachable!(),
+                    };
+                    assert_eq!(
+                        lit(&c, y),
+                        want,
+                        "{} with {n} inputs, row {row:0n$b}",
+                        kind.name()
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn input_count_is_limited_and_only_for_gates() {
+        let mut c = Circuit::new();
+        let g = c.add(ComponentKind::And, Pos2::ZERO);
+        let n = c.add(ComponentKind::Not, Pos2::ZERO);
+        let ff = c.add(ComponentKind::Dff, Pos2::ZERO);
+        c.set_input_count(g, 9);
+        assert_eq!(c.component(g).unwrap().input_count(), 4);
+        c.set_input_count(g, 1);
+        assert_eq!(c.component(g).unwrap().input_count(), 2);
+        c.set_input_count(n, 3);
+        c.set_input_count(ff, 2);
+        assert_eq!(c.component(n).unwrap().input_count(), 1);
+        assert_eq!(c.component(ff).unwrap().input_count(), 3);
+    }
+
+    #[test]
+    fn pins_only_exist_for_the_inputs_a_gate_has() {
+        let mut c = Circuit::new();
+        let s = c.add(ComponentKind::Switch, Pos2::ZERO);
+        let g = c.add(ComponentKind::Or, Pos2::ZERO);
+        assert_eq!(
+            c.connect(output(s), input(g, 2)),
+            Err(ConnectError::NoSuchPin)
+        );
+        c.set_input_count(g, 3);
+        assert!(c.connect(output(s), input(g, 2)).is_ok());
+    }
+
+    #[test]
+    fn removing_inputs_drops_their_wires_and_is_an_edit() {
+        let (mut c, switches, y) = wide_gate(ComponentKind::Or, 4);
+        let g = c
+            .wires()
+            .iter()
+            .find(|w| w.to.component == y)
+            .unwrap()
+            .from
+            .component;
+        set(&mut c, switches[3], true);
+        assert!(lit(&c, y));
+
+        let before = c.revision();
+        c.set_input_count(g, 3);
+        assert!(c.revision() > before);
+        assert_eq!(c.wires().len(), 4, "the wire into input 3 is gone");
+        assert!(!lit(&c, y), "so its switch no longer matters");
+        let again = c.revision();
+        c.set_input_count(g, 3);
+        assert_eq!(c.revision(), again, "no change, no edit");
+    }
+
+    #[test]
+    fn four_bit_synchronous_counter_with_a_three_input_and() {
+        // J = K of bit n is the AND of all lower bits.
+        let mut c = Circuit::new();
+        let clk = c.add(ComponentKind::Clock, Pos2::ZERO);
+        let high = c.add(ComponentKind::Not, Pos2::ZERO);
+        let ffs: Vec<_> = (0..4)
+            .map(|_| c.add(ComponentKind::Jk, Pos2::ZERO))
+            .collect();
+        let and2 = c.add(ComponentKind::And, Pos2::ZERO);
+        let and3 = c.add(ComponentKind::And, Pos2::ZERO);
+        c.set_input_count(and3, 3);
+        for (i, &ff) in ffs[..3].iter().enumerate() {
+            c.connect(q(0, ff), input(and3, i)).unwrap();
+            if i < 2 {
+                c.connect(q(0, ff), input(and2, i)).unwrap();
+            }
+        }
+        let enables = [output(high), q(0, ffs[0]), output(and2), output(and3)];
+        for (&ff, enable) in ffs.iter().zip(enables) {
+            c.connect(enable, input(ff, ComponentKind::JK_J)).unwrap();
+            c.connect(enable, input(ff, ComponentKind::JK_K)).unwrap();
+            c.connect(output(clk), input(ff, ComponentKind::JK_CLK))
+                .unwrap();
+        }
+        let count = |c: &Circuit| {
+            ffs.iter()
+                .enumerate()
+                .map(|(bit, &ff)| usize::from(c.component(ff).unwrap().value()) << bit)
+                .sum::<usize>()
+        };
+        let mut seen = Vec::new();
+        for _ in 0..18 {
+            seen.push(count(&c));
+            c.step_clock(clk);
+            c.step_clock(clk);
+        }
+        let expected: Vec<usize> = (0..18).map(|n| n % 16).collect();
+        assert_eq!(seen, expected);
+        assert!(c.is_stable());
     }
 }

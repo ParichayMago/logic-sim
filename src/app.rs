@@ -993,6 +993,9 @@ impl LogicSimApp {
                         ui.close();
                     }
                 }
+                if let Hit::Body(id) | Hit::Pin(Pin::Input(InputPin { component: id, .. })) = hit {
+                    self.input_count_menu(ui, id);
+                }
                 if let Hit::Body(id) | Hit::Label(id) | Hit::ClockRun(id) = hit
                     && self.can_rename(id)
                     && ui.button("Rename\u{2026}").clicked()
@@ -1022,6 +1025,32 @@ impl LogicSimApp {
                 }
             }
         }
+    }
+
+    /// Choices of how many inputs a gate has, for gates that can have more than two.
+    fn input_count_menu(&mut self, ui: &mut Ui, id: ComponentId) {
+        let Some(c) = self.circuit.component(id) else {
+            return;
+        };
+        let range = c.kind.input_range();
+        if range.start() == range.end() {
+            return;
+        }
+        let current = c.input_count();
+        for count in range {
+            if ui
+                .selectable_label(count == current, format!("{count} inputs"))
+                .clicked()
+            {
+                self.circuit.set_input_count(id, count);
+                if self.selection.is_some_and(|s| !self.selection_exists(s)) {
+                    self.selection = None;
+                }
+                self.context = None;
+                ui.close();
+            }
+        }
+        ui.separator();
     }
 
     fn set_cursor(&self, ui: &Ui, hovered: Option<Hit>) {
@@ -1217,7 +1246,7 @@ impl LogicSimApp {
         }
 
         for c in self.circuit.components() {
-            let inputs: Vec<(Pos2, bool)> = (0..c.kind.input_count())
+            let inputs: Vec<(Pos2, bool)> = (0..c.input_count())
                 .map(|index| {
                     let pin = InputPin {
                         component: c.id,
