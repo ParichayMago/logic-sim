@@ -384,6 +384,12 @@ impl LogicSimApp {
         }
     }
 
+    /// Adds a row to the timing diagram that shows these signals, top bit
+    /// first, as a number.
+    pub fn show_bus_in_timing(&mut self, bits: Vec<OutputPin>) {
+        self.timing.add_bus(&self.circuit, bits);
+    }
+
     /// Adds a signal to the timing diagram.
     pub fn show_in_timing(&mut self, pin: OutputPin) {
         self.timing.add(&self.circuit, pin);

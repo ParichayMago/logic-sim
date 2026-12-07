@@ -6,7 +6,7 @@ use std::path::Path;
 
 use ab_glyph::{Font, FontRef, PxScale, ScaleFont, point};
 
-use crate::timing::Snapshot;
+use crate::timing::{self, Snapshot};
 
 const WHITE: u8 = 255;
 const BLACK: u8 = 0;
@@ -58,6 +58,40 @@ impl Picture {
             for x in x0..x1 {
                 let p = &mut self.pixels[(y * self.width + x) as usize];
                 *p = (*p).min(shade);
+            }
+        }
+    }
+
+    /// A line at any angle, drawn as a trail of small squares.
+    fn line(&mut self, from: (f32, f32), to: (f32, f32), thickness: f32, shade: u8) {
+        let length = (to.0 - from.0)
+            .abs()
+            .max((to.1 - from.1).abs())
+            .ceil()
+            .max(1.0);
+        let steps = length as u32;
+        for i in 0..=steps {
+            let t = i as f32 / steps as f32;
+            let x = from.0 + (to.0 - from.0) * t;
+            let y = from.1 + (to.1 - from.1) * t;
+            self.fill(
+                x - thickness / 2.0,
+                y - thickness / 2.0,
+                x + thickness / 2.0,
+                y + thickness / 2.0,
+                shade,
+            );
+        }
+    }
+
+    /// Paints a rectangle white, over whatever is there.
+    fn clear(&mut self, x0: f32, y0: f32, x1: f32, y1: f32) {
+        let clamp = |v: f32, max: u32| (v.round().max(0.0) as u32).min(max);
+        let (x0, x1) = (clamp(x0, self.width), clamp(x1, self.width));
+        let (y0, y1) = (clamp(y0, self.height), clamp(y1, self.height));
+        for y in y0..y1 {
+            for x in x0..x1 {
+                self.pixels[(y * self.width + x) as usize] = WHITE;
             }
         }
     }
@@ -147,14 +181,14 @@ impl Geometry {
 
 pub fn render(snapshot: &Snapshot) -> (Picture, Geometry) {
     let font = font();
-    let columns = snapshot.levels.first().map_or(0, Vec::len).max(1);
-    let rows = snapshot.names.len();
+    let columns = snapshot.rows.first().map_or(0, |r| r.values.len()).max(1);
+    let rows = snapshot.rows.len();
     let last_step = snapshot.first_step + columns - 1;
 
     let name_width = snapshot
-        .names
+        .rows
         .iter()
-        .map(|n| text_width(&font, NAME_SIZE, n))
+        .map(|r| text_width(&font, NAME_SIZE, &r.name))
         .fold(text_width(&font, STEP_SIZE, "Step"), f32::max);
     let plot_left = MARGIN + name_width + LABEL_GAP;
 
@@ -200,6 +234,9 @@ pub fn render(snapshot: &Snapshot) -> (Picture, Geometry) {
         let x = geometry.column_left(column);
         picture.fill(x, axis_top, x + column_width, bottom, BAND);
     }
+    for &(_, column) in &marker_columns {
+        picture.vline(geometry.column_left(column), MARGIN, bottom, 2.0, MARKER);
+    }
 
     // Step numbers and a grid line at every step.
     picture.text(
@@ -228,9 +265,9 @@ pub fn render(snapshot: &Snapshot) -> (Picture, Geometry) {
     }
     picture.hline(MARGIN, plot_right, rows_top, 2.0, BLACK);
 
-    for row in 0..rows {
+    for (row, data) in snapshot.rows.iter().enumerate() {
         let top = rows_top + row as f32 * ROW_HEIGHT;
-        let name = &snapshot.names[row];
+        let name = &data.name;
         picture.text(
             &font,
             NAME_SIZE,
@@ -240,6 +277,46 @@ pub fn render(snapshot: &Snapshot) -> (Picture, Geometry) {
         );
         picture.hline(MARGIN, plot_right, top + ROW_HEIGHT, 1.0, GRID_LABELLED);
 
+        if data.bits > 1 {
+            let (high, low) = (geometry.high_y(row), geometry.low_y(row));
+            let mid = (high + low) / 2.0;
+            for run in timing::runs(&data.values) {
+                let (a, b) = (
+                    geometry.column_left(run.start),
+                    geometry.column_left(run.end),
+                );
+                let slant = ((b - a) / 3.0).min(14.0);
+                // A little inside the run, so neighbouring shapes never touch.
+                let (a, b) = (a + 1.5, b - 1.5);
+                let top_edge = (a + slant, high);
+                let corners = [
+                    top_edge,
+                    (b - slant, high),
+                    (b, mid),
+                    (b - slant, low),
+                    (a + slant, low),
+                    (a, mid),
+                ];
+                for i in 0..corners.len() {
+                    let next = corners[(i + 1) % corners.len()];
+                    picture.line(corners[i], next, LINE, BLACK);
+                }
+                let text = run.value.to_string();
+                let w = text_width(&font, NAME_SIZE, &text);
+                if w <= b - a - 2.0 * slant - 6.0 {
+                    let tx = (a + b - w) / 2.0;
+                    picture.clear(
+                        tx - 3.0,
+                        mid - NAME_SIZE * 0.5,
+                        tx + w + 3.0,
+                        mid + NAME_SIZE * 0.5,
+                    );
+                    picture.text(&font, NAME_SIZE, tx, mid + NAME_SIZE * 0.35, &text);
+                }
+            }
+            continue;
+        }
+
         let y = |level: bool| {
             if level {
                 geometry.high_y(row)
@@ -248,7 +325,8 @@ pub fn render(snapshot: &Snapshot) -> (Picture, Geometry) {
             }
         };
         let mut previous: Option<bool> = None;
-        for (column, &level) in snapshot.levels[row].iter().enumerate() {
+        for (column, &value) in data.values.iter().enumerate() {
+            let level = value.map(|v| v != 0);
             if let Some(level) = level {
                 let (a, b) = (
                     geometry.column_left(column),
@@ -268,7 +346,6 @@ pub fn render(snapshot: &Snapshot) -> (Picture, Geometry) {
 
     for &(i, column) in &marker_columns {
         let x = geometry.column_left(column);
-        picture.vline(x, MARGIN, bottom, 2.0, MARKER);
         let step = snapshot.first_step + column;
         let text = format!("{} {step}", ["A", "B"][i]);
         let w = text_width(&font, MARKER_SIZE, &text);

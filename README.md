@@ -71,6 +71,13 @@ If the file you name doesn't exist yet, you get an empty canvas and Save writes 
   name comes from the circuit's file, such as `counter-timing.png`.
   Ctrl+scroll, a pinch, or the − and + buttons zoom around the pointer, and Fit zooms so every
   step is across the panel.
+  Add bus makes a row that shows several signals as one number, like the count on a lab
+  sheet: tick the signals from the top bit down (for a counter Y3, then Y2, then Y1; the menu
+  stays open and shows each one's bit number), then press Add row. The row is drawn as a
+  band that changes where any of its bits changes, with the value in decimal (0 to 7 for
+  three bits) written in it. It is a row like any other: the × removes it, markers and the
+  line above the diagram read it as a number, and Export PNG draws it too. A bus takes
+  2 to 16 signals, and disappears if one of its parts is deleted.
   To read exact steps, click a column to drop marker A: it highlights that step, shows its
   number, and prints each signal's level there (in the diagram and in a line above it, so it
   still reads when the marker is scrolled out of view). A second click drops marker B and the

@@ -6,7 +6,11 @@
 //! to the wiring and undo are not steps; they only correct the newest column,
 //! which always shows the circuit as it is now.
 
-use egui::{Align2, Color32, FontId, Painter, Pos2, Rect, Sense, Stroke, StrokeKind, Ui, vec2};
+use egui::containers::menu::{MenuButton, MenuConfig};
+use egui::{
+    Align2, Color32, FontId, Painter, PopupCloseBehavior, Pos2, Rect, Sense, Shape, Stroke,
+    StrokeKind, Ui, vec2,
+};
 
 use crate::circuit::{Circuit, ComponentKind, OutputPin};
 
@@ -27,18 +31,67 @@ const MARKER_COLORS: [Color32; 2] = [
 ];
 const MARKER_NAMES: [&str; 2] = ["A", "B"];
 
+/// Most signals one bus can combine.
+pub const MAX_BUS_BITS: usize = 16;
+
+/// What a row shows.
+#[derive(Clone, PartialEq, Eq)]
+enum Source {
+    Signal(OutputPin),
+    /// Signals read as the bits of a number, the top bit first.
+    Bus(Vec<OutputPin>),
+}
+
+impl Source {
+    /// The row's value now: 0 or 1 for a signal, the number for a bus. `None`
+    /// if a part it reads is gone.
+    fn value(&self, circuit: &Circuit) -> Option<u32> {
+        match self {
+            Source::Signal(pin) => signal_level(circuit, *pin).map(u32::from),
+            Source::Bus(bits) => bits.iter().try_fold(0, |value, pin| {
+                Some(value << 1 | u32::from(signal_level(circuit, *pin)?))
+            }),
+        }
+    }
+
+    fn name(&self, circuit: &Circuit) -> Option<String> {
+        match self {
+            Source::Signal(pin) => signal_name(circuit, *pin),
+            Source::Bus(bits) => {
+                let names: Option<Vec<_>> = bits.iter().map(|p| signal_name(circuit, *p)).collect();
+                Some(names?.join(" "))
+            }
+        }
+    }
+
+    /// 1 for a signal, the number of bits for a bus.
+    fn bits(&self) -> usize {
+        match self {
+            Source::Signal(_) => 1,
+            Source::Bus(bits) => bits.len(),
+        }
+    }
+}
+
 struct Trace {
-    pin: OutputPin,
-    /// One entry per column; `None` before the signal was picked.
-    levels: Vec<Option<bool>>,
+    source: Source,
+    /// One entry per column; `None` before the row was added.
+    values: Vec<Option<u32>>,
+}
+
+/// One row of the picture.
+pub struct SnapshotRow {
+    pub name: String,
+    /// 1 for a signal, more for a bus.
+    pub bits: usize,
+    /// The value in every kept column, oldest first.
+    pub values: Vec<Option<u32>>,
 }
 
 /// Everything the picture needs, copied out of a [`Timing`].
 pub struct Snapshot {
-    /// One per row, top first.
-    pub names: Vec<String>,
-    /// Each row's level in every kept column, oldest first.
-    pub levels: Vec<Vec<Option<bool>>>,
+    /// Top row first.
+    pub rows: Vec<SnapshotRow>,
     /// The step of the first column.
     pub first_step: usize,
     pub markers: [Option<usize>; 2],
@@ -69,6 +122,8 @@ pub struct Timing {
     command: Option<ViewCommand>,
     /// Steps the two markers sit on: A is placed first, then B.
     markers: [Option<usize>; 2],
+    /// Signals ticked in the bus menu so far, top bit first.
+    bus_draft: Vec<OutputPin>,
 }
 
 impl Default for Timing {
@@ -82,6 +137,7 @@ impl Default for Timing {
             follow: true,
             command: None,
             markers: [None; 2],
+            bus_draft: Vec::new(),
         }
     }
 }
@@ -146,13 +202,35 @@ impl Timing {
         Self::default()
     }
 
-    /// The picked signals, top row first.
+    /// The picked signals, top row first. Buses are not included.
     pub fn signals(&self) -> Vec<OutputPin> {
-        self.traces.iter().map(|t| t.pin).collect()
+        self.traces
+            .iter()
+            .filter_map(|t| match t.source {
+                Source::Signal(pin) => Some(pin),
+                Source::Bus(_) => None,
+            })
+            .collect()
+    }
+
+    /// The buses, top row first, each as its bits from the top bit down.
+    pub fn buses(&self) -> Vec<Vec<OutputPin>> {
+        self.traces
+            .iter()
+            .filter_map(|t| match &t.source {
+                Source::Bus(bits) => Some(bits.clone()),
+                Source::Signal(_) => None,
+            })
+            .collect()
+    }
+
+    /// Rows in the diagram, signals and buses.
+    pub fn rows(&self) -> usize {
+        self.traces.len()
     }
 
     pub fn contains(&self, pin: OutputPin) -> bool {
-        self.traces.iter().any(|t| t.pin == pin)
+        self.traces.iter().any(|t| t.source == Source::Signal(pin))
     }
 
     /// Steps recorded so far, counting the starting state as step 0.
@@ -180,12 +258,15 @@ impl Timing {
             return None;
         }
         Some(Snapshot {
-            names: self
+            rows: self
                 .traces
                 .iter()
-                .map(|t| signal_name(circuit, t.pin).unwrap_or_default())
+                .map(|t| SnapshotRow {
+                    name: t.source.name(circuit).unwrap_or_default(),
+                    bits: t.source.bits(),
+                    values: t.values.clone(),
+                })
                 .collect(),
-            levels: self.traces.iter().map(|t| t.levels.clone()).collect(),
             first_step: self.total - self.kept,
             markers: self.markers,
         })
@@ -213,19 +294,37 @@ impl Timing {
         let column = step.checked_sub(self.total - self.kept)?;
         self.traces
             .iter()
-            .find(|t| t.pin == pin)?
-            .levels
+            .find(|t| t.source == Source::Signal(pin))?
+            .values
             .get(column)
             .copied()
             .flatten()
+            .map(|v| v != 0)
+    }
+
+    /// The number a row shows at a step: the level for a signal, the value
+    /// of the bits for a bus. `row` counts from the top.
+    pub fn value_at(&self, row: usize, step: usize) -> Option<u32> {
+        let column = step.checked_sub(self.total - self.kept)?;
+        self.traces.get(row)?.values.get(column).copied().flatten()
     }
 
     /// What a signal did, one entry per kept column, oldest first.
-    pub fn levels(&self, pin: OutputPin) -> Option<&[Option<bool>]> {
-        self.traces
+    pub fn levels(&self, pin: OutputPin) -> Option<Vec<Option<bool>>> {
+        let trace = self
+            .traces
             .iter()
-            .find(|t| t.pin == pin)
-            .map(|t| t.levels.as_slice())
+            .find(|t| t.source == Source::Signal(pin))?;
+        Some(trace.values.iter().map(|v| v.map(|v| v != 0)).collect())
+    }
+
+    /// What a bus did, one number per kept column, oldest first.
+    pub fn bus_values(&self, bits: &[OutputPin]) -> Option<Vec<Option<u32>>> {
+        let trace = self.traces.iter().find(|t| match &t.source {
+            Source::Bus(b) => b == bits,
+            Source::Signal(_) => false,
+        })?;
+        Some(trace.values.clone())
     }
 
     /// Adds a row for `pin` starting from now. Does nothing if it is there already
@@ -234,17 +333,40 @@ impl Timing {
         if self.contains(pin) {
             return;
         }
-        let Some(level) = signal_level(circuit, pin) else {
+        self.add_source(circuit, Source::Signal(pin));
+    }
+
+    /// Adds a row that shows `bits` as a number, the first signal being the top
+    /// bit. Needs two to [`MAX_BUS_BITS`] signals of this circuit, and does
+    /// nothing if the same bus is there already.
+    pub fn add_bus(&mut self, circuit: &Circuit, bits: Vec<OutputPin>) {
+        if bits.len() >= 2 && bits.len() <= MAX_BUS_BITS {
+            self.add_source(circuit, Source::Bus(bits));
+        }
+    }
+
+    fn add_source(&mut self, circuit: &Circuit, source: Source) {
+        if self.traces.iter().any(|t| t.source == source) {
+            return;
+        }
+        let Some(value) = source.value(circuit) else {
             return;
         };
         self.start_if_empty();
-        let mut levels = vec![None; self.kept];
-        *levels.last_mut().unwrap() = Some(level);
-        self.traces.push(Trace { pin, levels });
+        let mut values = vec![None; self.kept];
+        *values.last_mut().unwrap() = Some(value);
+        self.traces.push(Trace { source, values });
     }
 
     pub fn remove(&mut self, pin: OutputPin) {
-        self.traces.retain(|t| t.pin != pin);
+        self.traces.retain(|t| t.source != Source::Signal(pin));
+    }
+
+    /// Removes the row at this position, counting from the top.
+    pub fn remove_row(&mut self, row: usize) {
+        if row < self.traces.len() {
+            self.traces.remove(row);
+        }
     }
 
     pub fn toggle(&mut self, circuit: &Circuit, pin: OutputPin) {
@@ -270,8 +392,8 @@ impl Timing {
         self.total += 1;
         self.kept += 1;
         for t in &mut self.traces {
-            let last = *t.levels.last().unwrap();
-            t.levels.push(last);
+            let last = *t.values.last().unwrap();
+            t.values.push(last);
         }
         if self.kept > MAX_COLUMNS {
             let drop = self.kept - MAX_COLUMNS;
@@ -284,7 +406,7 @@ impl Timing {
                 }
             }
             for t in &mut self.traces {
-                t.levels.drain(..drop);
+                t.values.drain(..drop);
             }
         }
         self.refresh(circuit);
@@ -293,11 +415,10 @@ impl Timing {
     /// Makes the newest column match the circuit now, and drops rows whose
     /// part is gone.
     pub fn refresh(&mut self, circuit: &Circuit) {
-        self.traces
-            .retain(|t| signal_level(circuit, t.pin).is_some());
+        self.traces.retain(|t| t.source.value(circuit).is_some());
         for t in &mut self.traces {
-            if let Some(last) = t.levels.last_mut() {
-                *last = signal_level(circuit, t.pin);
+            if let Some(last) = t.values.last_mut() {
+                *last = t.source.value(circuit);
             }
         }
     }
@@ -310,10 +431,9 @@ impl Timing {
         self.left = 0.0;
         self.follow = true;
         self.markers = [None; 2];
-        let pins = self.signals();
-        self.traces.clear();
-        for pin in pins {
-            self.add(circuit, pin);
+        let sources: Vec<Source> = self.traces.drain(..).map(|t| t.source).collect();
+        for source in sources {
+            self.add_source(circuit, source);
         }
     }
 
@@ -328,23 +448,31 @@ impl Timing {
         let mut export = false;
         ui.horizontal_wrapped(|ui| {
             ui.strong("Timing diagram");
-            ui.menu_button("Signals", |ui| {
-                let pins = candidates(circuit);
-                if pins.is_empty() {
-                    ui.label("Place a part first");
-                }
-                for pin in pins {
-                    let Some(name) = signal_name(circuit, pin) else {
-                        continue;
-                    };
-                    let mut picked = self.contains(pin);
-                    if ui.checkbox(&mut picked, name).changed() {
-                        self.toggle(circuit, pin);
+            // Ticking several signals in a row shouldn't close the menu each time.
+            let stays_open =
+                MenuConfig::new().close_behavior(PopupCloseBehavior::CloseOnClickOutside);
+            let (signals, _) = MenuButton::new("Signals")
+                .config(stays_open.clone())
+                .ui(ui, |ui| {
+                    let pins = candidates(circuit);
+                    if pins.is_empty() {
+                        ui.label("Place a part first");
                     }
-                }
-            })
-            .response
-            .on_hover_text("Pick the signals to draw");
+                    for pin in pins {
+                        let Some(name) = signal_name(circuit, pin) else {
+                            continue;
+                        };
+                        let mut picked = self.contains(pin);
+                        if ui.checkbox(&mut picked, name).changed() {
+                            self.toggle(circuit, pin);
+                        }
+                    }
+                });
+            signals.on_hover_text("Pick the signals to draw");
+            let (bus, _) = MenuButton::new("Add bus")
+                .config(stays_open)
+                .ui(ui, |ui| self.bus_menu(ui, circuit));
+            bus.on_hover_text("Combine signals into one row that shows them as a number");
             let clear = ui.add_enabled(self.total > 1, egui::Button::new("Clear"));
             if clear
                 .on_hover_text("Start the diagram over from the circuit as it is now")
@@ -413,6 +541,64 @@ impl Timing {
         export
     }
 
+    /// The menu for building a bus: tick the signals from the top bit down.
+    fn bus_menu(&mut self, ui: &mut Ui, circuit: &Circuit) {
+        self.bus_draft
+            .retain(|pin| signal_level(circuit, *pin).is_some());
+        ui.label("Tick the signals from the top bit down:");
+        let pins = candidates(circuit);
+        if pins.is_empty() {
+            ui.label("Place a part first");
+        }
+        for pin in pins {
+            let Some(name) = signal_name(circuit, pin) else {
+                continue;
+            };
+            let at = self.bus_draft.iter().position(|p| *p == pin);
+            let text = match at {
+                Some(i) => format!("{name}  (bit {})", self.bus_draft.len() - i - 1),
+                None => name,
+            };
+            let mut ticked = at.is_some();
+            let full = self.bus_draft.len() >= MAX_BUS_BITS;
+            if ui
+                .add_enabled(ticked || !full, egui::Checkbox::new(&mut ticked, text))
+                .changed()
+            {
+                match at {
+                    Some(i) => {
+                        self.bus_draft.remove(i);
+                    }
+                    None => self.bus_draft.push(pin),
+                }
+            }
+        }
+        ui.separator();
+        let names: Vec<String> = self
+            .bus_draft
+            .iter()
+            .filter_map(|p| signal_name(circuit, *p))
+            .collect();
+        ui.label(if names.is_empty() {
+            "No signals ticked".to_owned()
+        } else {
+            format!("Bus: {}", names.join(" "))
+        });
+        let ready = self.bus_draft.len() >= 2;
+        let add = ui.add_enabled(ready, egui::Button::new("Add row"));
+        if add
+            .on_hover_text("The first signal ticked is the top bit")
+            .clicked()
+        {
+            let bits = std::mem::take(&mut self.bus_draft);
+            self.add_bus(circuit, bits);
+            ui.close();
+        }
+        if ui.button("Start over").clicked() {
+            self.bus_draft.clear();
+        }
+    }
+
     /// The markers' steps, the signals' levels there and the distance between them.
     fn readout(&self, ui: &mut Ui, circuit: &Circuit) {
         let [a, b] = self.markers;
@@ -427,9 +613,11 @@ impl Timing {
                 let levels: Vec<String> = self
                     .traces
                     .iter()
-                    .map(|t| {
-                        let name = signal_name(circuit, t.pin).unwrap_or_default();
-                        format!("{name}={}", level_text(self.level_at(t.pin, step)))
+                    .enumerate()
+                    .map(|(row, t)| {
+                        let name = t.source.name(circuit).unwrap_or_default();
+                        let value = value_text(t.source.bits(), self.value_at(row, step));
+                        format!("{name}={value}")
                     })
                     .collect();
                 let text = format!("{} at step {step}: {}", MARKER_NAMES[i], levels.join(", "));
@@ -592,7 +780,7 @@ impl Timing {
                 Stroke::new(1.0, faint.gamma_multiply(0.4)),
             );
 
-            let name = signal_name(circuit, trace.pin).unwrap_or_default();
+            let name = trace.source.name(circuit).unwrap_or_default();
             let label_clip = Rect::from_min_max(
                 Pos2::new(rect.left(), y0),
                 Pos2::new(plot_left - REMOVE_SIZE - 6.0, y0 + ROW_HEIGHT),
@@ -612,29 +800,66 @@ impl Timing {
                 .put(button, egui::Button::new("\u{d7}").small())
                 .on_hover_text(format!("Remove {name} from the diagram"));
             if button.clicked() {
-                remove = Some(trace.pin);
+                remove = Some(row);
             }
 
-            let y = |level: bool| if level { high_y } else { low_y };
             let stroke = Stroke::new(2.0, ink);
+            if trace.source.bits() > 1 {
+                for run in runs(&trace.values) {
+                    if run.end < first_shown || run.start > end_shown {
+                        continue;
+                    }
+                    let (a, b) = (x(run.start), x(run.end));
+                    let slant = (b - a).min(24.0) / 3.0;
+                    let mid = (high_y + low_y) / 2.0;
+                    plot.add(Shape::closed_line(
+                        vec![
+                            Pos2::new(a + slant, high_y),
+                            Pos2::new(b - slant, high_y),
+                            Pos2::new(b, mid),
+                            Pos2::new(b - slant, low_y),
+                            Pos2::new(a + slant, low_y),
+                            Pos2::new(a, mid),
+                        ],
+                        stroke,
+                    ));
+                    let text = run.value.to_string();
+                    let galley = plot.layout_no_wrap(text, FontId::proportional(13.0), ink);
+                    let room = (b - a) - 2.0 * slant - 4.0;
+                    if galley.size().x <= room {
+                        let at = Pos2::new((a + b) / 2.0, mid) - galley.size() / 2.0;
+                        plot.rect_filled(
+                            Rect::from_min_size(at, galley.size()).expand2(vec2(2.0, 0.0)),
+                            0.0,
+                            panel,
+                        );
+                        plot.galley(at, galley, ink);
+                    }
+                }
+                continue;
+            }
+            let y = |level: bool| if level { high_y } else { low_y };
             let mut previous = first_shown
                 .checked_sub(1)
-                .and_then(|column| trace.levels[column]);
-            for (i, &level) in trace.levels[first_shown..end_shown].iter().enumerate() {
+                .and_then(|column| trace.values[column]);
+            for (i, &value) in trace.values[first_shown..end_shown].iter().enumerate() {
                 let column = first_shown + i;
-                if let Some(level) = level {
+                if let Some(value) = value {
                     let (a, b) = (x(column), x(column + 1));
                     if let Some(before) = previous
-                        && before != level
+                        && before != value
                     {
                         plot.line_segment(
-                            [Pos2::new(a, y(before)), Pos2::new(a, y(level))],
+                            [Pos2::new(a, y(before != 0)), Pos2::new(a, y(value != 0))],
                             stroke,
                         );
                     }
-                    plot.line_segment([Pos2::new(a, y(level)), Pos2::new(b, y(level))], stroke);
+                    plot.line_segment(
+                        [Pos2::new(a, y(value != 0)), Pos2::new(b, y(value != 0))],
+                        stroke,
+                    );
                 }
-                previous = level;
+                previous = value;
             }
         }
         for &(i, column) in &marker_columns {
@@ -659,29 +884,57 @@ impl Timing {
                 panel,
             );
             for (row, trace) in self.traces.iter().enumerate() {
-                let level = trace.levels[column];
+                let value = trace.values[column];
                 badge(
                     &plot,
                     Pos2::new(edge, top + row as f32 * ROW_HEIGHT + ROW_HEIGHT / 2.0),
                     align,
-                    level_text(level).to_owned(),
+                    value_text(trace.source.bits(), value),
                     color,
                     panel,
                 );
             }
         }
-        if let Some(pin) = remove {
-            self.remove(pin);
+        if let Some(row) = remove {
+            self.remove_row(row);
         }
     }
 }
 
-fn level_text(level: Option<bool>) -> &'static str {
-    match level {
-        Some(true) => "1",
-        Some(false) => "0",
-        None => "\u{2013}",
+/// A row's value as text: 0 or 1 for a signal, the number for a bus, a dash
+/// where the row wasn't recorded.
+pub fn value_text(bits: usize, value: Option<u32>) -> String {
+    match (bits, value) {
+        (_, None) => "\u{2013}".to_owned(),
+        (_, Some(v)) => v.to_string(),
     }
+}
+
+/// A stretch of columns where a row holds one value.
+pub struct Run {
+    pub start: usize,
+    /// One past the last column.
+    pub end: usize,
+    pub value: u32,
+}
+
+/// The stretches of equal values, skipping columns before the row existed.
+pub fn runs(values: &[Option<u32>]) -> Vec<Run> {
+    let mut runs: Vec<Run> = Vec::new();
+    for (column, value) in values.iter().enumerate() {
+        let Some(value) = *value else {
+            continue;
+        };
+        match runs.last_mut() {
+            Some(run) if run.end == column && run.value == value => run.end += 1,
+            _ => runs.push(Run {
+                start: column,
+                end: column + 1,
+                value,
+            }),
+        }
+    }
+    runs
 }
 
 /// Small text on a filled, outlined plate so it reads over the waveforms.
