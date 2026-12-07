@@ -8,12 +8,15 @@ use egui::{
 };
 use egui_file_dialog::{DialogState, FileDialog};
 
-use crate::circuit::{Circuit, ComponentId, ComponentKind, InputPin, Pin, RenameError, Wire};
+use crate::circuit::{
+    Circuit, ComponentId, ComponentKind, InputPin, OutputPin, Pin, RenameError, Wire,
+};
 use crate::draw;
 use crate::file;
 use crate::history::History;
 use crate::layout::{self, GRID, PIN_HIT_RADIUS};
 use crate::route;
+use crate::timing::{self, Timing};
 
 const NEW: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::N);
 const OPEN: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::O);
@@ -104,6 +107,7 @@ pub struct LogicSimApp {
     pub circuit: Circuit,
     pub tool: Tool,
     pub selection: Option<Selection>,
+    pub timing: Timing,
     pan: Vec2,
     drag: Drag,
     /// What was under the pointer when the context menu was opened, and where.
@@ -138,6 +142,7 @@ impl Default for LogicSimApp {
             circuit: Circuit::new(),
             tool: Tool::Select,
             selection: None,
+            timing: Timing::new(),
             pan: Vec2::ZERO,
             drag: Drag::None,
             context: None,
@@ -200,11 +205,17 @@ impl LogicSimApp {
 
         egui::Panel::top("toolbar").show(ui, |ui| self.toolbar(ui));
         egui::Panel::bottom("status").show(ui, |ui| self.status_bar(ui));
+        egui::Panel::bottom("timing")
+            .resizable(true)
+            .default_size(150.0)
+            .show(ui, |ui| self.timing.ui(ui, &self.circuit));
         egui::CentralPanel::no_frame().show(ui, |ui| self.canvas(ui));
 
         self.file_dialog_ui(ui);
         self.unsaved_prompt_ui(ui);
         self.error_ui(ui);
+
+        self.timing.refresh(&self.circuit);
 
         if self.drag == Drag::None {
             self.history.record(&self.circuit, self.pending_flips);
@@ -277,6 +288,7 @@ impl LogicSimApp {
                 for id in ids {
                     self.circuit.tick_clock(id);
                 }
+                self.timing.step(&self.circuit);
             }
         }
     }
@@ -349,7 +361,27 @@ impl LogicSimApp {
         }
     }
 
+    /// Clicking a switch flips it and clicking a clock steps it one edge; each
+    /// is a step of the timing diagram. Other parts ignore the click.
+    fn flip(&mut self, id: ComponentId) {
+        let Some(kind) = self.circuit.component(id).map(|c| c.kind) else {
+            return;
+        };
+        if matches!(kind, ComponentKind::Switch | ComponentKind::Clock) {
+            self.circuit.toggle_switch(id);
+            self.circuit.step_clock(id);
+            self.pending_flips = true;
+            self.timing.step(&self.circuit);
+        }
+    }
+
+    /// Adds a signal to the timing diagram.
+    pub fn show_in_timing(&mut self, pin: OutputPin) {
+        self.timing.add(&self.circuit, pin);
+    }
+
     fn reset_view(&mut self) {
+        self.timing.reset();
         self.running.clear();
         self.selection = None;
         self.drag = Drag::None;
@@ -930,9 +962,7 @@ impl LogicSimApp {
                 Tool::Select => {
                     self.selection = match hovered {
                         Some(Hit::Body(id)) => {
-                            self.circuit.toggle_switch(id);
-                            self.circuit.step_clock(id);
-                            self.pending_flips = true;
+                            self.flip(id);
                             Some(Selection::Component(id))
                         }
                         Some(Hit::ClockRun(id)) => {
@@ -987,8 +1017,7 @@ impl LogicSimApp {
                         ui.close();
                     }
                     if ui.button("Step one edge").clicked() {
-                        self.circuit.step_clock(id);
-                        self.pending_flips = true;
+                        self.flip(id);
                         self.context = None;
                         ui.close();
                     }
@@ -1002,6 +1031,9 @@ impl LogicSimApp {
                 {
                     self.start_rename(id);
                     self.context = None;
+                }
+                if let Hit::Body(id) | Hit::Label(id) | Hit::ClockRun(id) = hit {
+                    self.timing_menu(ui, id);
                 }
                 let what = match hit {
                     Hit::Wire(_) => "Delete wire",
@@ -1023,6 +1055,29 @@ impl LogicSimApp {
                         self.context = None;
                     }
                 }
+            }
+        }
+    }
+
+    /// Items that put a part's signals in the timing diagram or take them out.
+    fn timing_menu(&mut self, ui: &mut Ui, id: ComponentId) {
+        let pins: Vec<_> = timing::candidates(&self.circuit)
+            .into_iter()
+            .filter(|p| p.component == id)
+            .collect();
+        for pin in &pins {
+            let Some(name) = timing::signal_name(&self.circuit, *pin) else {
+                continue;
+            };
+            let text = if self.timing.contains(*pin) {
+                format!("Hide {name} from timing diagram")
+            } else {
+                format!("Show {name} in timing diagram")
+            };
+            if ui.button(text).clicked() {
+                self.timing.toggle(&self.circuit, *pin);
+                self.context = None;
+                ui.close();
             }
         }
     }

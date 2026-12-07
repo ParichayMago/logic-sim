@@ -51,6 +51,16 @@ If the file you name doesn't exist yet, you get an empty canvas and Save writes 
   clock edge, J=K=0 holds Q, J=1 alone sets it, K=1 alone clears it, and J=K=1 toggles it.
   All flip-flops that see an edge sample together, so a synchronous counter (every clock
   input on one clock, J and K of each stage fed from the stages before it) counts correctly.
+- **Timing diagram:** the panel under the canvas draws the signals you pick, one row each,
+  with time running left to right. Pick them from the Signals menu, or right-click a part
+  and choose Show in timing diagram (flip-flops offer Q and Q' separately; lamps show
+  whether they are lit). One column is one step: an edge of a running clock, a click that
+  steps a clock, or a click that flips a switch, so two clock edges make a full period. The
+  newest column is on the right and the diagram moves along as steps arrive. A signal
+  picked later starts at the step it was picked; the × beside a row removes it, and Clear
+  starts the diagram over from the circuit as it is now. Rewiring or undoing only corrects
+  the newest column. Drag the panel's top edge to make it taller. The diagram isn't saved
+  and empties when you open another circuit or start a new one.
 - **Move:** drag a part (it snaps to the grid). Drag empty space to pan.
 - **Delete:** click a part or wire and press Del (or the Delete button), or right-click it.
 - **Undo:** Ctrl+Z undoes, Ctrl+Shift+Z or Ctrl+Y redoes (also in the Edit menu). Every
@@ -84,5 +94,5 @@ holding the bit it had. See the comment at the top of [`src/file.rs`](src/file.r
 cargo test
 ```
 
-`src/circuit.rs` and `src/file.rs` have the simulation and file format tests; `tests/ui.rs`
-and `tests/files.rs` drive the app with simulated mouse and keyboard input.
+`src/circuit.rs`, `src/file.rs` and `src/timing.rs` have the simulation and file format tests; `tests/ui.rs`,
+`tests/files.rs` and `tests/timing.rs` drive the app with simulated mouse and keyboard input.
