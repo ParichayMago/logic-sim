@@ -279,6 +279,27 @@ mod tests {
     }
 
     #[test]
+    fn every_kind_round_trips_under_its_lowercase_name() {
+        let mut c = Circuit::new();
+        for kind in ComponentKind::ALL {
+            c.add(kind, Pos2::ZERO);
+        }
+        let json = to_json(&c);
+        for name in [
+            "switch", "lamp", "and", "nand", "or", "nor", "xor", "xnor", "not",
+        ] {
+            assert!(json.contains(&format!("\"kind\": \"{name}\"")), "{name}");
+        }
+        let kinds: Vec<_> = from_json(&json)
+            .unwrap()
+            .components()
+            .iter()
+            .map(|c| c.kind)
+            .collect();
+        assert_eq!(kinds, ComponentKind::ALL);
+    }
+
+    #[test]
     fn save_and_load_through_a_file() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("half-adder.json");
@@ -330,7 +351,13 @@ mod tests {
         let sw = r#"{"id": 0, "kind": "switch", "x": 0, "y": 0}"#;
         let and = r#"{"id": 1, "kind": "and", "x": 0, "y": 0}"#;
         let two = format!("{sw}, {and}");
-        assert!(error(&with(r#"{"id": 0, "kind": "nand", "x": 0, "y": 0}"#, "")).contains("nand"));
+        assert!(
+            error(&with(
+                r#"{"id": 0, "kind": "flipflop", "x": 0, "y": 0}"#,
+                ""
+            ))
+            .contains("flipflop")
+        );
         assert_eq!(
             error(&with(&format!("{sw}, {sw}"), "")),
             "the file is damaged: two parts have id 0"

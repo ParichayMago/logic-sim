@@ -11,9 +11,9 @@ If the file you name doesn't exist yet, you get an empty canvas and Save writes 
 
 ## Using it
 
-- **Place a part:** pick Switch, Lamp, AND, OR, XOR or NOT in the toolbar, then click the
-  canvas. Hold Shift to place several; Esc goes back to Select. Right-clicking empty canvas
-  also offers a list of parts to place there.
+- **Place a part:** pick a Switch, Lamp or gate (AND, NAND, OR, NOR, XOR, XNOR, NOT) in the
+  toolbar, then click the canvas. Hold Shift to place several; Esc goes back to Select.
+  Right-clicking empty canvas also offers a list of parts to place there.
 - **Wire:** drag from one pin to another, output to input or input to output. Dropping on
   an input that already has a wire replaces it. Unconnected inputs read as 0.
 - **Flip a switch:** click it. Lamps and wires update immediately; green means 1.
@@ -27,7 +27,7 @@ If the file you name doesn't exist yet, you get an empty canvas and Save writes 
 Switches are named A, B, C, … and lamps Y1, Y2, … in the order you place them.
 
 The simulation settles the circuit after every change. Feedback loops that settle, such as
-an SR latch built from OR and NOT gates, hold their state; a loop that never settles (a NOT
+an SR latch built from two NOR gates, hold their state; a loop that never settles (a NOT
 feeding itself) shows a warning in the status bar.
 
 ## File format

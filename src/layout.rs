@@ -12,6 +12,8 @@ pub const PIN_HIT_RADIUS: f32 = 8.0;
 pub fn body_size(kind: ComponentKind) -> Vec2 {
     match kind {
         ComponentKind::And | ComponentKind::Or | ComponentKind::Xor => vec2(50.0, 40.0),
+        // Ten wider to make room for the output bubble.
+        ComponentKind::Nand | ComponentKind::Nor | ComponentKind::Xnor => vec2(60.0, 40.0),
         ComponentKind::Not | ComponentKind::Switch | ComponentKind::Lamp => vec2(40.0, 40.0),
     }
 }

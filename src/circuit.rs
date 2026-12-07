@@ -16,15 +16,22 @@ pub enum ComponentKind {
     Or,
     Xor,
     Not,
+    Nand,
+    Nor,
+    Xnor,
 }
 
 impl ComponentKind {
-    pub const ALL: [Self; 6] = [
+    /// In toolbar order.
+    pub const ALL: [Self; 9] = [
         Self::Switch,
         Self::Lamp,
         Self::And,
+        Self::Nand,
         Self::Or,
+        Self::Nor,
         Self::Xor,
+        Self::Xnor,
         Self::Not,
     ];
 
@@ -36,6 +43,9 @@ impl ComponentKind {
             Self::Or => "OR",
             Self::Xor => "XOR",
             Self::Not => "NOT",
+            Self::Nand => "NAND",
+            Self::Nor => "NOR",
+            Self::Xnor => "XNOR",
         }
     }
 
@@ -43,7 +53,7 @@ impl ComponentKind {
         match self {
             Self::Switch => 0,
             Self::Lamp | Self::Not => 1,
-            Self::And | Self::Or | Self::Xor => 2,
+            Self::And | Self::Or | Self::Xor | Self::Nand | Self::Nor | Self::Xnor => 2,
         }
     }
 
@@ -63,6 +73,9 @@ impl ComponentKind {
             Self::Or => inputs[0] || inputs[1],
             Self::Xor => inputs[0] ^ inputs[1],
             Self::Not => !inputs[0],
+            Self::Nand => !(inputs[0] && inputs[1]),
+            Self::Nor => !(inputs[0] || inputs[1]),
+            Self::Xnor => !(inputs[0] ^ inputs[1]),
         }
     }
 }
@@ -384,10 +397,13 @@ mod tests {
 
     #[test]
     fn truth_tables() {
-        let cases: [(ComponentKind, [bool; 4]); 3] = [
+        let cases = [
             (ComponentKind::And, [false, false, false, true]),
             (ComponentKind::Or, [false, true, true, true]),
             (ComponentKind::Xor, [false, true, true, false]),
+            (ComponentKind::Nand, [true, true, true, false]),
+            (ComponentKind::Nor, [true, false, false, false]),
+            (ComponentKind::Xnor, [true, false, false, true]),
         ];
         for (kind, expected) in cases {
             let (mut c, a, b, y) = two_input(kind);
@@ -539,6 +555,37 @@ mod tests {
         let r = c.revision();
         c.clear();
         assert!(c.revision() > r, "clearing is a change");
+    }
+
+    #[test]
+    fn nor_latch_sets_holds_and_resets() {
+        let mut c = Circuit::new();
+        let s = c.add(ComponentKind::Switch, Pos2::ZERO);
+        let r = c.add(ComponentKind::Switch, Pos2::ZERO);
+        let q = c.add(ComponentKind::Nor, Pos2::ZERO);
+        let qn = c.add(ComponentKind::Nor, Pos2::ZERO);
+        c.connect(output(r), input(q, 0)).unwrap();
+        c.connect(output(qn), input(q, 1)).unwrap();
+        c.connect(output(s), input(qn, 0)).unwrap();
+        c.connect(output(q), input(qn, 1)).unwrap();
+        let state = |c: &Circuit| (lit(c, q), lit(c, qn));
+
+        set(&mut c, s, true);
+        assert_eq!(state(&c), (true, false), "set");
+        set(&mut c, s, false);
+        assert_eq!(state(&c), (true, false), "hold after set");
+        set(&mut c, r, true);
+        assert_eq!(state(&c), (false, true), "reset");
+        set(&mut c, r, false);
+        assert_eq!(state(&c), (false, true), "hold after reset");
+        set(&mut c, s, true);
+        set(&mut c, r, true);
+        assert_eq!(
+            state(&c),
+            (false, false),
+            "S = R = 1 forces both outputs low"
+        );
+        assert!(c.is_stable());
     }
 
     #[test]

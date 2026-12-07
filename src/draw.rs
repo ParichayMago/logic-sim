@@ -68,7 +68,9 @@ pub fn body(painter: &Painter, b: &Body<'_>) {
         );
     };
     let input_reach = match b.kind {
-        ComponentKind::Or | ComponentKind::Xor => x0 + 6.0,
+        ComponentKind::Or | ComponentKind::Xor | ComponentKind::Nor | ComponentKind::Xnor => {
+            x0 + 6.0
+        }
         ComponentKind::Lamp => r.center().x - 16.0,
         _ => x0,
     };
@@ -79,39 +81,29 @@ pub fn body(painter: &Painter, b: &Body<'_>) {
         lead(at, x1, b.value);
     }
 
+    const BUBBLE: f32 = 4.0;
+    let inverted = matches!(
+        b.kind,
+        ComponentKind::Not | ComponentKind::Nand | ComponentKind::Nor | ComponentKind::Xnor
+    );
+    // The gate outline, leaving room on the right for the bubble.
+    let shape = if inverted {
+        Rect::from_min_max(r.min, pos2(x1 - 2.0 * BUBBLE - 1.0, y1))
+    } else {
+        r
+    };
+
     match b.kind {
-        ComponentKind::And => {
-            let radius = r.height() / 2.0;
-            let cx = x1 - radius;
-            let mut points = vec![pos2(x0, y0)];
-            points.extend(arc(pos2(cx, ym), radius, -90.0, 90.0));
-            points.push(pos2(x0, y1));
-            filled_outline(painter, points, pos2(x0 + r.width() * 0.4, ym), stroke);
-        }
-        ComponentKind::Or => or_shape(painter, r, stroke),
-        ComponentKind::Xor => {
-            let body = Rect::from_min_max(pos2(x0 + 7.0, y0), r.max);
-            or_shape(painter, body, stroke);
-            let back: Vec<Pos2> = (0..=16)
-                .map(|i| {
-                    quad(
-                        pos2(x0, y0),
-                        pos2(x0 + 14.0, ym),
-                        pos2(x0, y1),
-                        i as f32 / 16.0,
-                    )
-                })
-                .collect();
-            painter.add(Shape::line(back, stroke));
-        }
+        ComponentKind::And | ComponentKind::Nand => and_shape(painter, shape, stroke),
+        ComponentKind::Or | ComponentKind::Nor => or_shape(painter, shape, stroke),
+        ComponentKind::Xor | ComponentKind::Xnor => xor_shape(painter, shape, stroke),
         ComponentKind::Not => {
-            let bubble = 4.0;
-            let tip = pos2(x1 - 2.0 * bubble - 1.0, ym);
-            let points = vec![pos2(x0, y0 + 4.0), tip, pos2(x0, y1 - 4.0)];
+            let points = vec![
+                pos2(x0, y0 + 4.0),
+                pos2(shape.right(), ym),
+                pos2(x0, y1 - 4.0),
+            ];
             filled_outline(painter, points, pos2(x0 + 10.0, ym), stroke);
-            let c = pos2(x1 - bubble, ym);
-            painter.circle_filled(c, bubble, BODY);
-            painter.circle_stroke(c, bubble, stroke);
         }
         ComponentKind::Switch => {
             painter.rect_filled(r, 6.0, BODY);
@@ -150,6 +142,12 @@ pub fn body(painter: &Painter, b: &Body<'_>) {
         }
     }
 
+    if inverted {
+        let c = pos2(x1 - BUBBLE, ym);
+        painter.circle_filled(c, BUBBLE, BODY);
+        painter.circle_stroke(c, BUBBLE, stroke);
+    }
+
     if !b.label.is_empty() {
         painter.text(
             pos2(r.center().x, y0 - 3.0),
@@ -159,6 +157,36 @@ pub fn body(painter: &Painter, b: &Body<'_>) {
             OUTLINE,
         );
     }
+}
+
+fn and_shape(painter: &Painter, r: Rect, stroke: Stroke) {
+    let (x0, x1, y0, y1, ym) = (r.left(), r.right(), r.top(), r.bottom(), r.center().y);
+    let radius = r.height() / 2.0;
+    let mut points = vec![pos2(x0, y0)];
+    points.extend(arc(pos2(x1 - radius, ym), radius, -90.0, 90.0));
+    points.push(pos2(x0, y1));
+    filled_outline(painter, points, pos2(x0 + r.width() * 0.4, ym), stroke);
+}
+
+/// An OR outline with a second curve behind it.
+fn xor_shape(painter: &Painter, r: Rect, stroke: Stroke) {
+    let (x0, y0, y1, ym) = (r.left(), r.top(), r.bottom(), r.center().y);
+    or_shape(
+        painter,
+        Rect::from_min_max(pos2(x0 + 7.0, y0), r.max),
+        stroke,
+    );
+    let back: Vec<Pos2> = (0..=16)
+        .map(|i| {
+            quad(
+                pos2(x0, y0),
+                pos2(x0 + 14.0, ym),
+                pos2(x0, y1),
+                i as f32 / 16.0,
+            )
+        })
+        .collect();
+    painter.add(Shape::line(back, stroke));
 }
 
 fn or_shape(painter: &Painter, r: Rect, stroke: Stroke) {
