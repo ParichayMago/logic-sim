@@ -124,14 +124,14 @@ impl ComponentKind {
         matches!(self, Self::Dff | Self::Jk)
     }
 
-    fn clock_input(self) -> usize {
+    pub fn clock_input(self) -> usize {
         match self {
             Self::Jk => Self::JK_CLK,
             _ => Self::DFF_CLK,
         }
     }
 
-    fn reset_input(self) -> usize {
+    pub fn reset_input(self) -> usize {
         match self {
             Self::Jk => Self::JK_RESET,
             _ => Self::DFF_RESET,
@@ -202,6 +202,15 @@ pub struct Wire {
     pub to: InputPin,
 }
 
+/// What a flip-flop's inputs read when it last took a clock edge.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EdgeSample {
+    /// Which edge this was: 1 for the part's first, then counting up.
+    pub serial: u64,
+    /// The level on every input pin at that moment, in pin order.
+    pub inputs: Vec<bool>,
+}
+
 #[derive(Clone, Debug)]
 pub struct Component {
     pub id: ComponentId,
@@ -218,9 +227,19 @@ pub struct Component {
     /// Where a flip-flop saw its clock input at the last settled state, to
     /// tell a rising edge from a clock that is merely high.
     clock_seen: bool,
+    /// Edges this flip-flop has taken since it was placed.
+    edges: u64,
+    /// The inputs at the edge that last set the flip-flop's bit, until a reset
+    /// clears it.
+    last_edge: Option<EdgeSample>,
 }
 
 impl Component {
+    /// The inputs a flip-flop sampled at the edge that last set its bit.
+    pub fn last_edge(&self) -> Option<&EdgeSample> {
+        self.last_edge.as_ref()
+    }
+
     /// The stored or computed level: a flip-flop's Q.
     pub fn value(&self) -> bool {
         self.value
@@ -267,6 +286,22 @@ impl Circuit {
             next_revision: 1,
             ..Default::default()
         }
+    }
+
+    /// Whether `other` behaves and reads the same: the same parts, wires,
+    /// levels and flip-flop edge samples. Where parts sit on the canvas doesn't matter.
+    pub fn same_state(&self, other: &Circuit) -> bool {
+        self.wires == other.wires
+            && self.components.len() == other.components.len()
+            && self.components.iter().zip(&other.components).all(|(a, b)| {
+                a.id == b.id
+                    && a.kind == b.kind
+                    && a.label == b.label
+                    && a.inputs == b.inputs
+                    && a.switch_on == b.switch_on
+                    && a.value == b.value
+                    && a.last_edge == b.last_edge
+            })
     }
 
     pub fn components(&self) -> &[Component] {
@@ -337,6 +372,8 @@ impl Circuit {
             switch_on: false,
             value: false,
             clock_seen: false,
+            edges: 0,
+            last_edge: None,
         });
         self.rewired();
         id
@@ -622,7 +659,8 @@ impl Circuit {
                         }
                         _ => level(ComponentKind::DFF_D),
                     };
-                    triggered.push((i, next));
+                    let sample = (0..c.input_count()).map(level).collect();
+                    triggered.push((i, next, sample));
                 }
                 self.components[i].clock_seen = clock;
             }
@@ -630,8 +668,14 @@ impl Circuit {
                 self.stable = true;
                 return;
             }
-            for (i, next) in triggered {
-                self.components[i].value = next;
+            for (i, next, inputs) in triggered {
+                let c = &mut self.components[i];
+                c.value = next;
+                c.edges += 1;
+                c.last_edge = Some(EdgeSample {
+                    serial: c.edges,
+                    inputs,
+                });
             }
         }
     }
@@ -647,6 +691,7 @@ impl Circuit {
                 if c.kind.is_flip_flop() {
                     if c.value && input(&self.components, c, c.kind.reset_input()) {
                         self.components[i].value = false;
+                        self.components[i].last_edge = None;
                         changed = true;
                     }
                     continue;

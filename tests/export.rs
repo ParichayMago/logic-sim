@@ -205,3 +205,105 @@ fn preview() {
     h.state_mut().timing.click_step(18);
     assert!(h.state_mut().export_png(path.into()));
 }
+
+#[test]
+fn wiring_edits_are_tagged_on_the_trace_and_listed_in_a_key() {
+    use logic_sim::circuit::InputPin;
+
+    let mut h = harness();
+    let lab = build_xor_lab(&mut h);
+    h.state_mut().show_in_timing(out(lab.lamp, 0));
+    h.state_mut().show_in_timing(out(lab.a, 0));
+    h.run();
+    let a = body_center(&h, lab.a);
+    click_at(&mut h, a);
+    // One edit that cuts both wires into the XOR, then an undo that restores them.
+    for index in 0..2 {
+        h.state_mut().circuit.disconnect(InputPin {
+            component: lab.gate,
+            index,
+        });
+    }
+    h.run();
+    h.state_mut().undo();
+    h.run();
+    assert_eq!(h.state().timing.steps(), 3);
+
+    let mut snapshot = h.state().timing.snapshot(&h.state().circuit).unwrap();
+    let (with, g) = export::render(&snapshot);
+    assert_eq!(
+        g.key_lines,
+        [
+            "Wiring edits",
+            "E1  Step 2: Cut the wire from A into XOR 1 input 1",
+            "            Cut the wire from B into XOR 1 input 2",
+            "E2  Step 3: Added a wire from A into XOR 1 input 1",
+            "            Added a wire from B into XOR 1 input 2",
+        ]
+    );
+    let key_chars = g.key_lines.iter().map(|l| l.chars().count()).max().unwrap();
+    assert!(
+        with.width as f32 >= key_chars as f32 * 8.0 + 48.0,
+        "the picture is wide enough for the key"
+    );
+
+    snapshot.edits.iter_mut().for_each(|e| *e = None);
+    let (without, g0) = export::render(&snapshot);
+    assert!(g0.key_lines.is_empty());
+    assert!(with.height > without.height + 4 * 28, "room for the key");
+    assert!(g.rows_top > g0.rows_top, "a strip for the tags");
+
+    // Between the rows' own lines, the edit's dashed line is the only thing
+    // at the edit's column edge.
+    let ink_at = |p: &export::Picture, g: &export::Geometry, column: usize| {
+        let x = g.column_left(column) as u32;
+        let y0 = (g.rows_top + g.row_height + 2.0) as u32;
+        let y1 = (g.high_y(1) - 4.0) as u32;
+        (y0..y1).filter(|&y| p.pixel(x, y) < 120).count()
+    };
+    assert!(ink_at(&with, &g, 2) > 0, "dashed line at the first edit");
+    assert!(ink_at(&with, &g, 3) > 0, "dashed line at the second edit");
+    assert_eq!(ink_at(&with, &g, 1), 0, "none at a plain step");
+    assert_eq!(ink_at(&without, &g0, 2), 0);
+
+    // The key itself is ink under the rows.
+    let key_top = (g.rows_top + 2.0 * g.row_height) as u32 + 10;
+    let key_ink = (key_top..with.height)
+        .flat_map(|y| (0..with.width).map(move |x| (x, y)))
+        .filter(|&(x, y)| with.pixel(x, y) < 80)
+        .count();
+    assert!(
+        key_ink > 500,
+        "the key is written out: {key_ink} dark pixels"
+    );
+}
+
+/// Like `preview`, with wiring edits among the steps:
+/// `PREVIEW_EDITS_PNG=/tmp/e.png cargo test preview_edits`.
+#[test]
+fn preview_edits() {
+    use logic_sim::circuit::InputPin;
+    let Ok(path) = std::env::var("PREVIEW_EDITS_PNG") else {
+        return;
+    };
+    let mut h = harness();
+    let lab = build_xor_lab(&mut h);
+    h.state_mut().show_in_timing(out(lab.lamp, 0));
+    h.state_mut().show_in_timing(out(lab.a, 0));
+    h.state_mut().show_in_timing(out(lab.b, 0));
+    h.run();
+    let (a, b) = (body_center(&h, lab.a), body_center(&h, lab.b));
+    click_at(&mut h, a);
+    click_at(&mut h, b);
+    h.state_mut().circuit.disconnect(InputPin {
+        component: lab.gate,
+        index: 0,
+    });
+    h.run();
+    click_at(&mut h, a);
+    click_at(&mut h, b);
+    h.state_mut().undo();
+    h.run();
+    click_at(&mut h, a);
+    assert!(h.state_mut().export_png(path.into()));
+}

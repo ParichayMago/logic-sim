@@ -2,9 +2,12 @@
 //! column per step.
 //!
 //! A step is one change you make or the clock makes: an edge of the running
-//! clocks, a click that steps a clock, or a click that flips a switch. Edits
-//! to the wiring and undo are not steps; they only correct the newest column,
-//! which always shows the circuit as it is now.
+//! clocks, a click that steps a clock, a click that flips a switch, or an edit
+//! that changes the wiring. Undo or redo that leaves the wiring as it is, and
+//! moving parts, are not steps; they only correct the newest column, which
+//! always shows the circuit as it is now.
+
+use std::sync::Arc;
 
 use egui::containers::menu::{MenuButton, MenuConfig};
 use egui::{
@@ -12,7 +15,9 @@ use egui::{
     StrokeKind, Ui, vec2,
 };
 
-use crate::circuit::{Circuit, ComponentKind, OutputPin};
+use crate::circuit::{Circuit, ComponentId, ComponentKind, InputPin, OutputPin};
+use crate::draw;
+use crate::explain::{Explanation, describe_edit, explain};
 
 /// Columns kept; older ones are dropped as new ones arrive.
 const MAX_COLUMNS: usize = 2000;
@@ -30,6 +35,8 @@ const MARKER_COLORS: [Color32; 2] = [
     Color32::from_rgb(255, 170, 60),
     Color32::from_rgb(110, 170, 255),
 ];
+/// The mark on a step that was a wiring edit.
+const EDIT_COLOR: Color32 = Color32::from_rgb(210, 130, 255);
 const MARKER_NAMES: [&str; 2] = ["A", "B"];
 
 /// Most signals one bus can combine.
@@ -52,6 +59,14 @@ impl Source {
             Source::Bus(bits) => bits.iter().try_fold(0, |value, pin| {
                 Some(value << 1 | u32::from(signal_level(circuit, *pin)?))
             }),
+        }
+    }
+
+    /// The signals the row reads, top bit first.
+    fn pins(&self) -> Vec<OutputPin> {
+        match self {
+            Source::Signal(pin) => vec![*pin],
+            Source::Bus(bits) => bits.clone(),
         }
     }
 
@@ -120,6 +135,35 @@ struct Trace {
     values: Vec<Option<u32>>,
 }
 
+/// The explanation of a signal at one step, with the flip-flop edge behind it.
+pub struct WhyItem {
+    pub explanation: Explanation,
+    /// When the clock edge that set a flip-flop's bit came, in words.
+    pub edge_note: Option<String>,
+}
+
+/// What the "why" panel shows: a signal at a step, and the signals followed
+/// back from it.
+pub struct Why {
+    pub step: usize,
+    /// The row's name, then each signal followed back from it.
+    pub trail: Vec<String>,
+    /// What the last signal on the trail did: one item, or one per bit for a bus row
+    /// that hasn't been followed back yet.
+    pub items: Vec<WhyItem>,
+    /// The row's value at the step, as text.
+    pub value: String,
+    /// What the step was, if it was a wiring edit.
+    pub edit: Option<String>,
+}
+
+/// The step being explained, and the signals followed back from the row.
+struct Inspection {
+    source: Source,
+    step: usize,
+    trail: Vec<OutputPin>,
+}
+
 /// One row of the picture.
 pub struct SnapshotRow {
     pub name: String,
@@ -138,6 +182,9 @@ pub struct Snapshot {
     /// The step of the first column.
     pub first_step: usize,
     pub markers: [Option<usize>; 2],
+    /// One entry per kept column, oldest first: what the wiring edit that made
+    /// the column did, or `None` for any other step.
+    pub edits: Vec<Option<String>>,
 }
 
 /// Zoom buttons and the like, applied the next time the diagram is drawn,
@@ -167,6 +214,13 @@ pub struct Timing {
     markers: [Option<usize>; 2],
     /// Signals ticked in the bus menu so far, top bit first.
     bus_draft: Vec<OutputPin>,
+    /// The circuit as it was at each kept column, which is what the explanations
+    /// are worked out from.
+    frames: Vec<Arc<Circuit>>,
+    /// Like `frames`: what the wiring edit that made each column did, for
+    /// columns that are one.
+    edits: Vec<Option<Arc<str>>>,
+    inspected: Option<Inspection>,
 }
 
 impl Default for Timing {
@@ -181,8 +235,45 @@ impl Default for Timing {
             command: None,
             markers: [None; 2],
             bus_draft: Vec::new(),
+            frames: Vec::new(),
+            edits: Vec::new(),
+            inspected: None,
         }
     }
+}
+
+/// Draws one explanation, then the one behind it for a lamp. Returns the
+/// signal whose button was clicked, if any.
+fn explanation_ui(ui: &mut Ui, e: &Explanation) -> Option<OutputPin> {
+    let mut clicked = None;
+    ui.label(&e.reason);
+    if !e.inputs.is_empty() {
+        ui.label(format!("{}:", e.inputs_title));
+        for input in &e.inputs {
+            ui.horizontal(|ui| {
+                ui.add_space(16.0);
+                match input.from_pin {
+                    Some(pin) => {
+                        if ui
+                            .button(input.text())
+                            .on_hover_text("Follow this input back to the signal that drives it")
+                            .clicked()
+                        {
+                            clicked = Some(pin);
+                        }
+                    }
+                    None => {
+                        ui.colored_label(draw::EMPTY_PIN, input.text())
+                            .on_hover_text("Marked with a ring on the canvas");
+                    }
+                }
+            });
+        }
+    }
+    if let Some(driver) = &e.driver {
+        clicked = clicked.or(explanation_ui(ui, driver));
+    }
+    clicked
 }
 
 /// The level of a signal now, or `None` if the part or pin doesn't exist.
@@ -195,12 +286,10 @@ pub fn signal_level(circuit: &Circuit, pin: OutputPin) -> Option<bool> {
     }
 }
 
-/// A name for a signal. Switches, clocks and lamps use their own name; other
-/// parts are numbered by kind in the order they were placed.
-pub fn signal_name(circuit: &Circuit, pin: OutputPin) -> Option<String> {
-    signal_level(circuit, pin)?;
-    let c = circuit.component(pin.component)?;
-    let base = if c.label.is_empty() {
+/// A name for a part: its own name, or its kind numbered in the order placed.
+pub fn part_name(circuit: &Circuit, id: ComponentId) -> Option<String> {
+    let c = circuit.component(id)?;
+    Some(if c.label.is_empty() {
         let rank = circuit
             .components()
             .iter()
@@ -210,7 +299,15 @@ pub fn signal_name(circuit: &Circuit, pin: OutputPin) -> Option<String> {
         format!("{} {}", c.kind.name(), rank + 1)
     } else {
         c.label.clone()
-    };
+    })
+}
+
+/// A name for a signal. Switches, clocks and lamps use their own name; other
+/// parts are numbered by kind in the order they were placed.
+pub fn signal_name(circuit: &Circuit, pin: OutputPin) -> Option<String> {
+    signal_level(circuit, pin)?;
+    let c = circuit.component(pin.component)?;
+    let base = part_name(circuit, c.id)?;
     Some(if c.kind.is_flip_flop() {
         let q = if pin.index == ComponentKind::DFF_QN {
             "Q'"
@@ -313,6 +410,11 @@ impl Timing {
                 .collect(),
             first_step: self.total - self.kept,
             markers: self.markers,
+            edits: self
+                .edits
+                .iter()
+                .map(|e| e.as_deref().map(str::to_owned))
+                .collect(),
         })
     }
 
@@ -331,6 +433,149 @@ impl Timing {
         } else {
             self.markers = [Some(step), None];
         }
+    }
+
+    /// Shows why the row at this position (counting from the top) had its
+    /// level at `step`. Markers are left alone.
+    pub fn inspect(&mut self, row: usize, step: usize) {
+        if let Some(t) = self.traces.get(row) {
+            self.inspected = Some(Inspection {
+                source: t.source.clone(),
+                step,
+                trail: Vec::new(),
+            });
+        }
+    }
+
+    /// Stops showing an explanation.
+    pub fn stop_inspecting(&mut self) {
+        self.inspected = None;
+    }
+
+    /// The row (counting from the top) and step being explained, if it is still there.
+    pub fn inspected(&self) -> Option<(usize, usize)> {
+        let i = self.inspected.as_ref()?;
+        let row = self.traces.iter().position(|t| t.source == i.source)?;
+        self.value_at(row, i.step)?;
+        Some((row, i.step))
+    }
+
+    /// What the wiring edit that made this step did, in words; `None` if the
+    /// step wasn't a wiring edit or is no longer kept.
+    pub fn edit_at(&self, step: usize) -> Option<&str> {
+        let column = step.checked_sub(self.total - self.kept)?;
+        self.edits.get(column)?.as_deref()
+    }
+
+    /// Follows an input of the signal being explained back to the signal
+    /// wired to it, at the same step.
+    pub fn trace_back(&mut self, pin: OutputPin) {
+        if let Some(i) = &mut self.inspected {
+            i.trail.push(pin);
+        }
+    }
+
+    /// Goes back to the explanation `depth` signals along the trail: 0 is the row itself.
+    pub fn trace_to(&mut self, depth: usize) {
+        if let Some(i) = &mut self.inspected {
+            i.trail.truncate(depth);
+        }
+    }
+
+    /// The signals followed back from the row so far.
+    pub fn trail(&self) -> &[OutputPin] {
+        self.inspected.as_ref().map_or(&[], |i| &i.trail)
+    }
+
+    fn frame_at(&self, step: usize) -> Option<&Circuit> {
+        let column = step.checked_sub(self.total - self.kept)?;
+        self.frames.get(column).map(|f| &**f)
+    }
+
+    /// Why `pin` had its level at `step`, from the circuit as it was then.
+    pub fn explain_at(&self, pin: OutputPin, step: usize) -> Option<Explanation> {
+        explain(self.frame_at(step)?, pin)
+    }
+
+    fn why_item(&self, pin: OutputPin, step: usize) -> Option<WhyItem> {
+        let explanation = self.explain_at(pin, step)?;
+        let edge_note = explanation.edge.map(|serial| {
+            let mut first = step;
+            while first > self.total - self.kept
+                && self.explain_at(pin, first - 1).and_then(|e| e.edge) == Some(serial)
+            {
+                first -= 1;
+            }
+            if first > self.total - self.kept {
+                format!("That clock edge came at step {first}.")
+            } else {
+                format!("That clock edge came at step {first} or earlier.")
+            }
+        });
+        Some(WhyItem {
+            explanation,
+            edge_note,
+        })
+    }
+
+    /// What the panel shows now, or `None` if nothing is being explained.
+    pub fn why(&self, circuit: &Circuit) -> Option<Why> {
+        let (row, step) = self.inspected()?;
+        let i = self.inspected.as_ref()?;
+        let trace = &self.traces[row];
+        let frame = self.frame_at(step)?;
+        let mut trail = vec![trace.source.name(circuit).unwrap_or_default()];
+        trail.extend(
+            i.trail
+                .iter()
+                .map(|p| signal_name(frame, *p).unwrap_or_default()),
+        );
+        let pins = match i.trail.last() {
+            Some(pin) => vec![*pin],
+            None => trace.source.pins(),
+        };
+        Some(Why {
+            step,
+            trail,
+            items: pins
+                .into_iter()
+                .filter_map(|p| self.why_item(p, step))
+                .collect(),
+            value: value_text(trace.source.bits(), trace.format, self.value_at(row, step)),
+            edit: self.edit_at(step).map(str::to_owned),
+        })
+    }
+
+    /// The input pins shown as empty in the panel that still have no wire, for
+    /// the canvas to mark.
+    pub fn empty_inputs(&self, circuit: &Circuit) -> Vec<InputPin> {
+        let Some(why) = self.why(circuit) else {
+            return Vec::new();
+        };
+        why.items
+            .iter()
+            .flat_map(|item| item.explanation.empty_inputs())
+            .filter(|pin| {
+                circuit
+                    .component(pin.component)
+                    .is_some_and(|c| pin.index < c.input_count())
+                    && circuit.wire_into(*pin).is_none()
+            })
+            .collect()
+    }
+
+    /// The explanation of what is on show as lines of text: the row's signals
+    /// at `step`, or the last signal followed back from them.
+    pub fn explanation_lines(&self, row: usize, step: usize) -> Option<Vec<String>> {
+        self.value_at(row, step)?;
+        let trace = self.traces.get(row)?;
+        let mut lines = Vec::new();
+        for pin in trace.source.pins() {
+            let item = self.why_item(pin, step)?;
+            lines.extend(item.explanation.lines());
+            lines.extend(item.edge_note);
+        }
+        Some(lines)
     }
 
     /// The level of a signal at a step, if it was picked by then and is still kept.
@@ -396,7 +641,7 @@ impl Timing {
         let Some(value) = source.value(circuit) else {
             return;
         };
-        self.start_if_empty();
+        self.start_if_empty(circuit);
         let mut values = vec![None; self.kept];
         *values.last_mut().unwrap() = Some(value);
         self.traces.push(Trace {
@@ -442,10 +687,12 @@ impl Timing {
         }
     }
 
-    fn start_if_empty(&mut self) {
+    fn start_if_empty(&mut self, circuit: &Circuit) {
         if self.kept == 0 {
             self.total = 1;
             self.kept = 1;
+            self.frames = vec![Arc::new(circuit.clone())];
+            self.edits = vec![None];
         }
     }
 
@@ -453,9 +700,12 @@ impl Timing {
     /// Call it after the change; the column before it keeps the levels from
     /// the last [`Self::refresh`], which is how things were before the change.
     pub fn step(&mut self, circuit: &Circuit) {
-        self.start_if_empty();
+        self.start_if_empty(circuit);
         self.total += 1;
         self.kept += 1;
+        let edit = describe_edit(self.frames.last().unwrap(), circuit);
+        self.edits.push(edit.map(Arc::from));
+        self.frames.push(self.frames.last().unwrap().clone());
         for t in &mut self.traces {
             let last = *t.values.last().unwrap();
             t.values.push(last);
@@ -470,21 +720,42 @@ impl Timing {
                     *marker = None;
                 }
             }
+            self.frames.drain(..drop);
+            self.edits.drain(..drop);
             for t in &mut self.traces {
                 t.values.drain(..drop);
             }
         }
-        self.refresh(circuit);
+        self.update_newest(circuit);
     }
 
     /// Makes the newest column match the circuit now, and drops rows whose
-    /// part is gone.
+    /// part is gone. If the wiring is not what the newest column recorded, the
+    /// edit is a step of its own: that column keeps the circuit as it was and
+    /// a new one starts with the rewired circuit.
     pub fn refresh(&mut self, circuit: &Circuit) {
+        if self
+            .frames
+            .last()
+            .is_some_and(|last| last.wires() != circuit.wires())
+        {
+            self.step(circuit);
+        } else {
+            self.update_newest(circuit);
+        }
+    }
+
+    fn update_newest(&mut self, circuit: &Circuit) {
         self.traces.retain(|t| t.source.value(circuit).is_some());
         for t in &mut self.traces {
             if let Some(last) = t.values.last_mut() {
                 *last = t.source.value(circuit);
             }
+        }
+        if let Some(last) = self.frames.last_mut()
+            && !last.same_state(circuit)
+        {
+            *last = Arc::new(circuit.clone());
         }
     }
 
@@ -496,6 +767,9 @@ impl Timing {
         self.left = 0.0;
         self.follow = true;
         self.markers = [None; 2];
+        self.inspected = None;
+        self.frames.clear();
+        self.edits.clear();
         let rows: Vec<_> = self
             .traces
             .drain(..)
@@ -590,9 +864,12 @@ impl Timing {
             {
                 export = true;
             }
-            ui.weak("Click: marker \u{b7} Drag or scroll: look back \u{b7} Ctrl+scroll: zoom");
+            ui.weak(
+                "Click: marker \u{b7} Right-click: why \u{b7} Drag or scroll: look back \u{b7} Ctrl+scroll: zoom",
+            );
         });
         self.readout(ui, circuit);
+        self.explanation_panel(ui, circuit);
         if self.traces.is_empty() {
             ui.label(
                 "Pick signals with Signals above, or right-click a part and choose \
@@ -705,6 +982,60 @@ impl Timing {
         });
     }
 
+    /// Why the signal asked about had its level at that step, with its inputs
+    /// as buttons that follow the signal back to what drives it.
+    fn explanation_panel(&mut self, ui: &mut Ui, circuit: &Circuit) {
+        let Some(why) = self.why(circuit) else {
+            return;
+        };
+        let mut close = false;
+        let mut back_to = None;
+        let mut follow = None;
+        ui.group(|ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.strong(format!(
+                    "Why {} = {} at step {}",
+                    why.trail[0], why.value, why.step
+                ));
+                close = ui.small_button("\u{d7}").on_hover_text("Close").clicked();
+            });
+            if let Some(edit) = &why.edit {
+                ui.colored_label(EDIT_COLOR, format!("This step was an edit: {edit}."));
+            }
+            if why.trail.len() > 1 {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("Followed back:");
+                    for (depth, name) in why.trail.iter().enumerate() {
+                        if depth > 0 {
+                            ui.label(">");
+                        }
+                        let last = depth + 1 == why.trail.len();
+                        if ui
+                            .add_enabled(!last, egui::Button::new(name).small())
+                            .on_hover_text("Go back to this signal")
+                            .clicked()
+                        {
+                            back_to = Some(depth);
+                        }
+                    }
+                });
+            }
+            for item in &why.items {
+                follow = follow.or(explanation_ui(ui, &item.explanation));
+                if let Some(note) = &item.edge_note {
+                    ui.label(note);
+                }
+            }
+        });
+        if close {
+            self.inspected = None;
+        } else if let Some(depth) = back_to {
+            self.trace_to(depth);
+        } else if let Some(pin) = follow {
+            self.trace_back(pin);
+        }
+    }
+
     /// Keeps the pointed-at column where it is while the column width changes.
     fn zoom(&mut self, factor: f32, anchor: f32) {
         let width = (self.column_width * factor).clamp(MIN_COLUMN_WIDTH, MAX_COLUMN_WIDTH);
@@ -783,6 +1114,18 @@ impl Timing {
                 self.click_step(self.total - self.kept + column as usize);
             }
         }
+        if response.secondary_clicked()
+            && let Some(p) = response.interact_pointer_pos()
+            && p.x >= plot_left
+            && p.x <= plot_left + plot_width
+            && p.y >= top
+        {
+            let column = (left + (p.x - plot_left) / width).floor();
+            let row = ((p.y - top) / ROW_HEIGHT).floor() as usize;
+            if column >= 0.0 && (column as usize) < self.kept && row < self.traces.len() {
+                self.inspect(row, self.total - self.kept + column as usize);
+            }
+        }
         let x = |column: usize| plot_left + (column as f32 - left) * width;
         let first_shown = left.floor() as usize;
         let end_shown = ((left + visible).ceil() as usize + 1).min(self.kept);
@@ -836,6 +1179,60 @@ impl Timing {
             );
             plot.rect_filled(band, 0.0, color.gamma_multiply(0.18));
             plot.vline(x(column), top..=bottom, Stroke::new(2.0, color));
+        }
+
+        let shown = self
+            .edits
+            .iter()
+            .enumerate()
+            .take(end_shown)
+            .skip(first_shown);
+        for (column, _) in shown.filter(|(_, edit)| edit.is_some()) {
+            let at = x(column);
+            plot.vline(
+                at,
+                top..=bottom,
+                Stroke::new(1.0, EDIT_COLOR.gamma_multiply(0.6)),
+            );
+            let mid = Pos2::new(at, rect.top() + AXIS_HEIGHT - 4.0);
+            plot.add(Shape::convex_polygon(
+                vec![
+                    mid + vec2(0.0, -4.0),
+                    mid + vec2(4.0, 0.0),
+                    mid + vec2(0.0, 4.0),
+                    mid + vec2(-4.0, 0.0),
+                ],
+                EDIT_COLOR,
+                Stroke::NONE,
+            ));
+        }
+        let edit_hover = response.hover_pos().and_then(|p| {
+            let in_axis = p.y >= rect.top() && p.y < top;
+            let column = ((left + (p.x - plot_left) / width).round()) as isize;
+            let near = (p.x - x(column.max(0) as usize)).abs() <= 8.0;
+            (in_axis && near && p.x >= plot_left && column >= 0)
+                .then(|| self.edits.get(column as usize)?.as_deref())
+                .flatten()
+                .map(|text| {
+                    let step = first_step + column as usize;
+                    format!("Step {step}: {text}")
+                })
+        });
+        if let Some(text) = edit_hover {
+            response.clone().on_hover_text_at_pointer(text);
+        }
+
+        if let Some((row, step)) = self.inspected()
+            && let Some(column) = step.checked_sub(first_step)
+        {
+            let cell = Rect::from_min_max(
+                Pos2::new(x(column), top + row as f32 * ROW_HEIGHT),
+                Pos2::new(
+                    x(column + 1).max(x(column) + 1.0),
+                    top + (row + 1) as f32 * ROW_HEIGHT,
+                ),
+            );
+            plot.rect_stroke(cell, 0.0, Stroke::new(2.0, ink), StrokeKind::Inside);
         }
 
         let mut remove = None;

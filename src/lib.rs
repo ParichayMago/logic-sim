@@ -1,6 +1,7 @@
 pub mod app;
 pub mod circuit;
 mod draw;
+pub mod explain;
 pub mod export;
 pub mod file;
 mod history;

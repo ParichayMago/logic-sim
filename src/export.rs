@@ -14,6 +14,7 @@ const GRID: u8 = 205;
 const GRID_LABELLED: u8 = 150;
 const BAND: u8 = 232;
 const MARKER: u8 = 70;
+const EDIT: u8 = 90;
 
 const MARGIN: f32 = 24.0;
 const ROW_HEIGHT: f32 = 68.0;
@@ -25,6 +26,17 @@ const STEP_SIZE: f32 = 21.0;
 const MARKER_SIZE: f32 = 23.0;
 const LINE: f32 = 3.0;
 const LABEL_GAP: f32 = 28.0;
+/// One level of edit tags above the step numbers.
+const TAG_ROW: f32 = 28.0;
+const TAG_SIZE: f32 = 21.0;
+const KEY_SIZE: f32 = 21.0;
+const KEY_LINE: f32 = 28.0;
+/// Space between the last row and the key.
+const KEY_GAP: f32 = 30.0;
+/// From an edit's line to where its tag's text starts.
+const TAG_TEXT_INDENT: f32 = 11.0;
+/// The key wraps at the plot's width, but never narrower than this.
+const MIN_KEY_WIDTH: f32 = 900.0;
 /// How wide the plot may get before step numbers are thinned out.
 const MAX_PLOT_WIDTH: f32 = 2600.0;
 const PREFERRED_PLOT_WIDTH: f32 = 1600.0;
@@ -101,6 +113,26 @@ impl Picture {
         }
     }
 
+    /// A line of dashes, `dash` long with `gap` between.
+    fn dashed_vline(&mut self, x: f32, y0: f32, y1: f32, thickness: f32, shade: u8) {
+        let (dash, gap) = (7.0, 5.0);
+        let mut y = y0;
+        while y < y1 {
+            self.vline(x, y, (y + dash).min(y1), thickness, shade);
+            y += dash + gap;
+        }
+    }
+
+    /// A solid diamond `r` pixels from its centre to each corner.
+    fn diamond(&mut self, cx: f32, cy: f32, r: f32, shade: u8) {
+        let mut dy = -r;
+        while dy <= r {
+            let half = r - dy.abs();
+            self.fill(cx - half, cy + dy - 0.5, cx + half, cy + dy + 0.5, shade);
+            dy += 1.0;
+        }
+    }
+
     fn hline(&mut self, x0: f32, x1: f32, y: f32, thickness: f32, shade: u8) {
         self.fill(x0, y - thickness / 2.0, x1, y + thickness / 2.0, shade);
     }
@@ -131,6 +163,42 @@ impl Picture {
             caret += scaled.h_advance(id);
         }
     }
+}
+
+/// Splits `text` into lines of at most `max` pixels, breaking between words.
+/// A word too long for a line gets a line to itself.
+fn wrap(font: &FontRef, size: f32, text: &str, max: f32) -> Vec<String> {
+    let mut lines: Vec<String> = Vec::new();
+    for word in text.split_whitespace() {
+        match lines.last_mut() {
+            Some(line) if text_width(font, size, &format!("{line} {word}")) <= max => {
+                line.push(' ');
+                line.push_str(word);
+            }
+            _ => lines.push(word.to_owned()),
+        }
+    }
+    lines
+}
+
+/// The key to the edit tags: "E1  Step 2: Cut the wire from A into XOR 1 input 1".
+/// Each change of an edit has its own line, lined up under the first.
+fn edit_key(font: &FontRef, edits: &[(usize, &str)], max: f32) -> Vec<String> {
+    let indent = |n: usize| " ".repeat(n);
+    let mut lines = Vec::new();
+    for (i, (step, text)) in edits.iter().enumerate() {
+        let head = format!("E{}  Step {step}: ", i + 1);
+        let pad = head.chars().count();
+        let room = max - text_width(font, KEY_SIZE, &head);
+        for (n, change) in text.split("; ").enumerate() {
+            let prefix = if n == 0 { head.clone() } else { indent(pad) };
+            for (k, part) in wrap(font, KEY_SIZE, change, room).into_iter().enumerate() {
+                let prefix = if k == 0 { prefix.clone() } else { indent(pad) };
+                lines.push(format!("{prefix}{part}"));
+            }
+        }
+    }
+    lines
 }
 
 fn font() -> FontRef<'static> {
@@ -168,6 +236,8 @@ pub struct Geometry {
     pub label_every: usize,
     pub wave_inset: f32,
     pub line: f32,
+    /// The lines of the key to the wiring edits, heading first; empty with no edits.
+    pub key_lines: Vec<String>,
 }
 
 impl Geometry {
@@ -232,11 +302,64 @@ pub fn render(snapshot: &Snapshot) -> (Picture, Geometry) {
 
     let has_markers = snapshot.markers.iter().any(Option::is_some);
     let strip = if has_markers { MARKER_STRIP } else { 0.0 };
-    let axis_top = MARGIN + strip;
-    let rows_top = axis_top + AXIS_HEIGHT;
     let plot_right = plot_left + columns as f32 * column_width;
-    let width = (plot_right + MARGIN).ceil() as u32;
-    let height = (rows_top + rows as f32 * ROW_HEIGHT + MARGIN).ceil() as u32;
+
+    // The wiring edits: a tag over each, from the left, on the lowest level
+    // where it doesn't run into the one before.
+    let edits: Vec<(usize, &str)> = snapshot
+        .edits
+        .iter()
+        .take(columns)
+        .enumerate()
+        .filter_map(|(column, e)| Some((column, e.as_deref()?)))
+        .collect();
+    let mut level_ends: Vec<f32> = Vec::new();
+    let mut tag_levels = Vec::new();
+    for (n, &(column, _)) in edits.iter().enumerate() {
+        let x = plot_left + column as f32 * column_width;
+        let end = x + TAG_TEXT_INDENT + text_width(&font, TAG_SIZE, &format!("E{}", n + 1)) + 8.0;
+        let level = level_ends
+            .iter()
+            .position(|&e| e <= x)
+            .unwrap_or(level_ends.len());
+        if level == level_ends.len() {
+            level_ends.push(end);
+        } else {
+            level_ends[level] = end;
+        }
+        tag_levels.push(level);
+    }
+    let edit_strip = if edits.is_empty() {
+        0.0
+    } else {
+        level_ends.len() as f32 * TAG_ROW + 6.0
+    };
+    let tag_top = MARGIN + strip;
+    let axis_top = tag_top + edit_strip;
+    let rows_top = axis_top + AXIS_HEIGHT;
+    let key: Vec<String> = if edits.is_empty() {
+        Vec::new()
+    } else {
+        let steps: Vec<(usize, &str)> = edits
+            .iter()
+            .map(|&(column, text)| (snapshot.first_step + column, text))
+            .collect();
+        let max = (plot_right - 2.0 * MARGIN).max(MIN_KEY_WIDTH);
+        std::iter::once("Wiring edits".to_owned())
+            .chain(edit_key(&font, &steps, max))
+            .collect()
+    };
+    let key_height = if key.is_empty() {
+        0.0
+    } else {
+        KEY_GAP + key.len() as f32 * KEY_LINE
+    };
+    let key_width = key
+        .iter()
+        .map(|l| text_width(&font, KEY_SIZE, l))
+        .fold(0.0, f32::max);
+    let width = (plot_right + MARGIN).max(key_width + 2.0 * MARGIN).ceil() as u32;
+    let height = (rows_top + rows as f32 * ROW_HEIGHT + key_height + MARGIN).ceil() as u32;
     let mut picture = Picture::new(width, height);
     let geometry = Geometry {
         plot_left,
@@ -246,6 +369,7 @@ pub fn render(snapshot: &Snapshot) -> (Picture, Geometry) {
         label_every,
         wave_inset: WAVE_INSET,
         line: LINE,
+        key_lines: key.clone(),
     };
     let bottom = rows_top + rows as f32 * ROW_HEIGHT;
 
@@ -291,6 +415,29 @@ pub fn render(snapshot: &Snapshot) -> (Picture, Geometry) {
         }
     }
     picture.hline(MARGIN, plot_right, rows_top, 2.0, BLACK);
+
+    // Edit lines run from their tags through every row; the tags go on top.
+    let tag_y = |level: usize| tag_top + (level + 1) as f32 * TAG_ROW - 7.0;
+    for (&(column, _), &level) in edits.iter().zip(&tag_levels) {
+        let x = geometry.column_left(column);
+        let from = tag_y(level) - TAG_SIZE * 0.35 + 4.0;
+        picture.dashed_vline(x, from, bottom, 2.0, EDIT);
+    }
+    for (n, (&(column, _), &level)) in edits.iter().zip(&tag_levels).enumerate() {
+        let x = geometry.column_left(column);
+        let label = format!("E{}", n + 1);
+        let w = text_width(&font, TAG_SIZE, &label);
+        let baseline = tag_y(level);
+        let middle = baseline - TAG_SIZE * 0.35;
+        picture.clear(
+            x + 2.0,
+            baseline - TAG_SIZE,
+            x + TAG_TEXT_INDENT + w + 4.0,
+            baseline + 4.0,
+        );
+        picture.diamond(x, middle, 6.0, BLACK);
+        picture.text(&font, TAG_SIZE, x + TAG_TEXT_INDENT, baseline, &label);
+    }
 
     for (row, data) in snapshot.rows.iter().enumerate() {
         let top = rows_top + row as f32 * ROW_HEIGHT;
@@ -400,6 +547,21 @@ pub fn render(snapshot: &Snapshot) -> (Picture, Geometry) {
         if x1 - x0 > w + 16.0 {
             let tx = (x0 + x1 - w) / 2.0;
             picture.text(&font, MARKER_SIZE, tx, MARGIN + MARKER_STRIP * 0.55, &text);
+        }
+    }
+
+    if !key.is_empty() {
+        let mut baseline = bottom + KEY_GAP;
+        picture.hline(
+            MARGIN,
+            width as f32 - MARGIN,
+            bottom + KEY_GAP / 2.0,
+            1.0,
+            GRID_LABELLED,
+        );
+        for line in &key {
+            picture.text(&font, KEY_SIZE, MARGIN, baseline, line);
+            baseline += KEY_LINE;
         }
     }
 

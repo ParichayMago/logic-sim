@@ -9,6 +9,8 @@ use crate::circuit::ComponentKind;
 
 pub const HIGH: Color32 = Color32::from_rgb(80, 220, 100);
 pub const LOW: Color32 = Color32::from_rgb(90, 100, 110);
+/// Rings an input pin that has nothing wired to it.
+pub const EMPTY_PIN: Color32 = Color32::from_rgb(255, 170, 60);
 pub const SELECTED: Color32 = Color32::from_rgb(110, 170, 255);
 const OUTLINE: Color32 = Color32::from_gray(210);
 const BODY: Color32 = Color32::from_gray(48);
@@ -38,6 +40,12 @@ pub fn pin(painter: &Painter, at: Pos2, high: bool, hovered: bool) {
     if hovered {
         painter.circle_stroke(at, radius + 1.5, Stroke::new(1.5, Color32::WHITE));
     }
+}
+
+/// Rings an empty input pin so it stands out among the wired ones.
+pub fn empty_pin(painter: &Painter, at: Pos2) {
+    painter.circle_stroke(at, 9.0, Stroke::new(2.5, EMPTY_PIN));
+    painter.circle_stroke(at, 12.0, Stroke::new(1.0, EMPTY_PIN.gamma_multiply(0.5)));
 }
 
 pub struct Body<'a> {

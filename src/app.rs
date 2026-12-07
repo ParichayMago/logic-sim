@@ -1366,6 +1366,7 @@ impl LogicSimApp {
             ));
         }
 
+        let empty = self.timing.empty_inputs(&self.circuit);
         for c in self.circuit.components() {
             let inputs: Vec<(Pos2, bool)> = (0..c.input_count())
                 .map(|index| {
@@ -1402,6 +1403,11 @@ impl LogicSimApp {
                     Pin::Output(p) => c.output(p.index),
                 };
                 draw::pin(painter, at + origin, high, highlighted_pin == Some(pin));
+                if let Pin::Input(p) = pin
+                    && empty.contains(&p)
+                {
+                    draw::empty_pin(painter, at + origin);
+                }
             }
         }
 

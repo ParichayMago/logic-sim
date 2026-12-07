@@ -171,6 +171,84 @@ fn rewiring_corrects_the_newest_column_instead_of_adding_one() {
 }
 
 #[test]
+fn rewiring_is_a_step_of_its_own_and_keeps_the_column_before_it() {
+    use logic_sim::circuit::InputPin;
+    let mut h = harness();
+    let lab = build_xor_lab(&mut h);
+    h.state_mut().show_in_timing(out(lab.lamp, 0));
+    h.run();
+    let a = body_center(&h, lab.a);
+    click_at(&mut h, a);
+    assert_eq!(h.state().timing.steps(), 1);
+    h.run();
+    assert_eq!(
+        h.state().timing.steps(),
+        1,
+        "nothing changed, so no new step"
+    );
+
+    // Cut the wire from A into the XOR without touching a clock or switch.
+    h.state_mut().circuit.disconnect(InputPin {
+        component: lab.gate,
+        index: 0,
+    });
+    h.run();
+    assert_eq!(h.state().timing.steps(), 2);
+    assert_eq!(
+        levels(&h, out(lab.lamp, 0)),
+        [false, true, false],
+        "the lamp was lit before the edit and is dark after it"
+    );
+    let before = h.state().timing.explanation_lines(0, 1).unwrap().join("\n");
+    assert!(
+        before.contains("input 1: wire from A carries 1"),
+        "{before}"
+    );
+    let after = h.state().timing.explanation_lines(0, 2).unwrap().join("\n");
+    assert!(after.contains("input 1: nothing wired here"), "{after}");
+    h.run();
+    assert_eq!(h.state().timing.steps(), 2);
+    assert_eq!(h.state().timing.edit_at(1), None);
+    assert_eq!(
+        h.state().timing.edit_at(2),
+        Some("Cut the wire from A into XOR 1 input 1")
+    );
+
+    // The edit column carries a mark in the axis that says so when hovered.
+    h.get_by_label("Fit").click();
+    h.run();
+    let r = diagram_rect(&h);
+    let t = &h.state().timing;
+    let on_axis = pos2(
+        r.left() + 150.0 + (2.0 - t.first_visible_step()) * t.column_width(),
+        r.top() + 9.0,
+    );
+    h.hover_at(on_axis);
+    for _ in 0..40 {
+        h.step();
+    }
+    h.get_by_label_contains("Step 2: Cut the wire from A into XOR 1 input 1")
+        .hover();
+    let off_axis = pos2(on_axis.x + 40.0, on_axis.y);
+    h.hover_at(off_axis);
+    h.run();
+    assert!(
+        h.query_by_label_contains("Step 2: Cut the wire").is_none(),
+        "only the edit's own mark explains it"
+    );
+    let at = cell_point(&h, 0, 2);
+    right_click(&mut h, at);
+    h.get_by_label_contains("This step was an edit: Cut the wire from A")
+        .hover();
+
+    // Undoing the cut is a rewiring too.
+    h.state_mut().undo();
+    h.run();
+    assert_eq!(h.state().timing.steps(), 3);
+    assert_eq!(levels(&h, out(lab.lamp, 0)), [false, true, false, true]);
+}
+
+#[test]
 fn deleting_a_part_removes_its_row() {
     let mut h = harness();
     let lab = build_xor_lab(&mut h);
@@ -395,4 +473,331 @@ fn clearing_the_diagram_removes_the_markers() {
     h.get_by_label("Clear").click();
     h.run();
     assert_eq!(h.state().timing.markers(), [None, None]);
+}
+
+fn right_click(h: &mut H, at: egui::Pos2) {
+    h.hover_at(at);
+    h.run();
+    for pressed in [true, false] {
+        h.event(egui::Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Secondary,
+            pressed,
+            modifiers: Default::default(),
+        });
+        h.run();
+    }
+}
+
+fn cell_point(h: &H, row: usize, step: usize) -> egui::Pos2 {
+    let p = step_point(h, step);
+    pos2(p.x, p.y + row as f32 * 34.0)
+}
+
+#[test]
+fn clicking_a_high_step_says_which_gate_and_inputs_made_it_high() {
+    let mut h = harness();
+    let lab = build_xor_lab(&mut h);
+    h.state_mut().show_in_timing(out(lab.lamp, 0));
+    h.run();
+    let p = body_center(&h, lab.a);
+    click_at(&mut h, p);
+    let p = body_center(&h, lab.b);
+    click_at(&mut h, p);
+    let p = body_center(&h, lab.a);
+    click_at(&mut h, p);
+    let p = body_center(&h, lab.b);
+    click_at(&mut h, p);
+    let p = body_center(&h, lab.a);
+    click_at(&mut h, p);
+    assert_eq!(
+        levels(&h, out(lab.lamp, 0)),
+        [false, true, false, true, false, true]
+    );
+    h.get_by_label("Fit").click();
+    h.run();
+
+    let at = cell_point(&h, 0, 1);
+    right_click(&mut h, at);
+    assert_eq!(h.state().timing.inspected(), Some((0, 1)));
+    let lines = h.state().timing.explanation_lines(0, 1).unwrap().join("\n");
+    assert!(
+        lines.contains("Y1 is lit because its input is high."),
+        "{lines}"
+    );
+    assert!(
+        lines.contains("XOR 1 is high because 1 of its 2 inputs are high, which is odd."),
+        "{lines}"
+    );
+    assert!(lines.contains("input 1: wire from A carries 1"), "{lines}");
+    assert!(lines.contains("input 2: wire from B carries 0"), "{lines}");
+    h.get_by_label_contains("Why Y1 = 1 at step 1").hover();
+
+    let later = h.state().timing.explanation_lines(0, 3).unwrap().join("\n");
+    assert!(later.contains("input 1: wire from A carries 0"), "{later}");
+    assert!(later.contains("input 2: wire from B carries 1"), "{later}");
+    let now = h.state().timing.explanation_lines(0, 5).unwrap().join("\n");
+    assert!(now.contains("input 1: wire from A carries 1"), "{now}");
+    assert!(now.contains("input 2: wire from B carries 0"), "{now}");
+    assert_eq!(
+        h.state().timing.explanation_lines(0, 2).unwrap()[..2],
+        ["Y1 is dark because its input is low.", "Inputs:",]
+    );
+}
+
+#[test]
+fn a_step_keeps_its_explanation_after_the_circuit_runs_on() {
+    let mut h = harness();
+    let lab = build_xor_lab(&mut h);
+    h.state_mut().show_in_timing(out(lab.lamp, 0));
+    h.run();
+    let p = body_center(&h, lab.a);
+    click_at(&mut h, p);
+    let before = h.state().timing.explanation_lines(0, 1).unwrap();
+    for _ in 0..4 {
+        let p = body_center(&h, lab.b);
+        click_at(&mut h, p);
+    }
+    let p = body_center(&h, lab.a);
+    click_at(&mut h, p);
+    assert_eq!(h.state().timing.explanation_lines(0, 1).unwrap(), before);
+    assert!(before.join("\n").contains("input 2: wire from B carries 0"));
+}
+
+#[test]
+fn a_flip_flop_explains_which_edge_and_inputs_set_it() {
+    let (mut h, lab) = long_run(6);
+    h.get_by_label("Fit").click();
+    h.run();
+    let q = out(lab.ff, ComponentKind::DFF_Q);
+    // Rising clock edges are steps 1, 3 and 5; Q toggles on each.
+    assert_eq!(
+        h.state().timing.level_at(q, 3),
+        Some(false),
+        "the second edge clears Q"
+    );
+    let at = cell_point(&h, 1, 5);
+    right_click(&mut h, at);
+    let lines = h.state().timing.explanation_lines(1, 5).unwrap();
+    let text = lines.join("\n");
+    assert!(
+        text.contains("at its last rising clock edge D was 1, so Q took that value"),
+        "{text}"
+    );
+    assert!(text.contains("Inputs at that clock edge:"), "{text}");
+    assert!(text.contains("clock: wire from"), "{text}");
+    assert_eq!(lines.last().unwrap(), "That clock edge came at step 5.");
+    // Steps 5 and 6 are the same edge; the later column still points at step 5.
+    let held = h.state().timing.explanation_lines(1, 6).unwrap();
+    assert_eq!(held.last().unwrap(), "That clock edge came at step 5.");
+}
+
+/// A, B -> AND -> OR (with a third switch C) -> lamp, so there is a gate behind a gate.
+fn build_two_gate_lab(h: &mut H) -> (ComponentId, ComponentId, ComponentId, ComponentId) {
+    let a = place(h, ComponentKind::Switch, pos2(100.0, 100.0));
+    let b = place(h, ComponentKind::Switch, pos2(100.0, 220.0));
+    let c = place(h, ComponentKind::Switch, pos2(100.0, 340.0));
+    let and = place(h, ComponentKind::And, pos2(280.0, 160.0));
+    let or = place(h, ComponentKind::Or, pos2(440.0, 220.0));
+    let lamp = place(h, ComponentKind::Lamp, pos2(600.0, 220.0));
+    drag(h, output_pin(h, a), input_pin(h, and, 0));
+    drag(h, output_pin(h, b), input_pin(h, and, 1));
+    drag(h, output_pin(h, and), input_pin(h, or, 0));
+    drag(h, output_pin(h, c), input_pin(h, or, 1));
+    drag(h, output_pin(h, or), input_pin(h, lamp, 0));
+    assert_eq!(h.state().circuit.wires().len(), 5);
+    (a, b, and, lamp)
+}
+
+#[test]
+fn right_click_asks_why_and_leaves_the_markers_alone() {
+    let (mut h, _) = long_run(30);
+    h.get_by_label("Fit").click();
+    h.run();
+    let at = step_point(&h, 11);
+    click_at(&mut h, at);
+    let at = step_point(&h, 18);
+    click_at(&mut h, at);
+    assert_eq!(h.state().timing.markers(), [Some(11), Some(18)]);
+
+    let at = cell_point(&h, 1, 14);
+    right_click(&mut h, at);
+    assert_eq!(h.state().timing.inspected(), Some((1, 14)));
+    assert_eq!(h.state().timing.markers(), [Some(11), Some(18)]);
+    h.get_by_label_contains("Why").hover();
+
+    let at = step_point(&h, 20);
+    click_at(&mut h, at);
+    assert_eq!(
+        h.state().timing.markers(),
+        [Some(20), None],
+        "a left click is still only a marker"
+    );
+    assert_eq!(h.state().timing.inspected(), Some((1, 14)));
+}
+
+#[test]
+fn an_input_can_be_followed_back_to_the_gate_behind_it_at_that_step() {
+    let mut h = harness();
+    let (a, b, and, lamp) = build_two_gate_lab(&mut h);
+    h.state_mut().show_in_timing(out(lamp, 0));
+    h.run();
+    let p = body_center(&h, a);
+    click_at(&mut h, p);
+    let p = body_center(&h, b);
+    click_at(&mut h, p);
+    // Step 2: A and B on, so AND and the lamp are high. Then both go off again.
+    let p = body_center(&h, a);
+    click_at(&mut h, p);
+    let p = body_center(&h, b);
+    click_at(&mut h, p);
+    assert_eq!(levels(&h, out(lamp, 0)), [false, false, true, false, false]);
+    h.get_by_label("Fit").click();
+    h.run();
+
+    let at = cell_point(&h, 0, 2);
+    right_click(&mut h, at);
+    assert_eq!(h.state().timing.trail(), []);
+    h.get_by_label_contains("input 1: wire from AND 1 carries 1")
+        .click();
+    h.run();
+    assert_eq!(h.state().timing.trail(), [out(and, 0)]);
+    h.get_by_label_contains("Followed back").hover();
+    h.get_by_label_contains("AND 1 is high because all its inputs are high")
+        .hover();
+    h.get_by_label_contains("input 1: wire from A carries 1")
+        .click();
+    h.run();
+    h.get_by_label_contains("A is high because the switch is on")
+        .hover();
+    assert_eq!(h.state().timing.trail().len(), 2);
+
+    // The circuit has moved on, but the trail still reads step 2.
+    assert_eq!(h.state().timing.inspected(), Some((0, 2)));
+    assert!(!h.state().circuit.component(and).unwrap().value());
+
+    h.get_by_label("AND 1").click();
+    h.run();
+    assert_eq!(h.state().timing.trail(), [out(and, 0)]);
+    assert_eq!(h.state().timing.markers(), [None, None]);
+}
+
+#[test]
+fn an_empty_input_is_told_apart_from_a_wire_carrying_zero() {
+    use logic_sim::circuit::InputPin;
+    let mut h = harness();
+    let a = place(&mut h, ComponentKind::Switch, pos2(100.0, 100.0));
+    let b = place(&mut h, ComponentKind::Switch, pos2(100.0, 220.0));
+    let and = place(&mut h, ComponentKind::And, pos2(280.0, 160.0));
+    let lamp = place(&mut h, ComponentKind::Lamp, pos2(440.0, 160.0));
+    let p = (output_pin(&h, a), input_pin(&h, and, 0));
+    drag(&mut h, p.0, p.1);
+    let p = (output_pin(&h, and), input_pin(&h, lamp, 0));
+    drag(&mut h, p.0, p.1);
+    h.state_mut().show_in_timing(out(lamp, 0));
+    h.run();
+
+    // Step 1: A is on but AND's second input has nothing wired to it.
+    let p = body_center(&h, a);
+    click_at(&mut h, p);
+    h.get_by_label("Fit").click();
+    h.run();
+    let at = cell_point(&h, 0, 1);
+    right_click(&mut h, at);
+    let empty = InputPin {
+        component: and,
+        index: 1,
+    };
+    let text = h.state().timing.explanation_lines(0, 1).unwrap().join("\n");
+    assert!(text.contains("input 1: wire from A carries 1"), "{text}");
+    assert!(
+        text.contains("input 2: nothing wired here, so it reads 0"),
+        "{text}"
+    );
+    assert!(
+        text.contains("AND 1 is low because input 2 is low."),
+        "{text}"
+    );
+    assert_eq!(h.state().timing.empty_inputs(&h.state().circuit), [empty]);
+    h.get_by_label_contains("input 2: nothing wired here")
+        .hover();
+
+    // Wire switch B (off) into it. Step 1 still says nothing was wired and the
+    // pin is no longer marked; the later steps say the wire carries 0.
+    let q = (output_pin(&h, b), input_pin(&h, and, 1));
+    drag(&mut h, q.0, q.1);
+    let p = body_center(&h, a);
+    click_at(&mut h, p);
+    click_at(&mut h, p);
+    let steps = h.state().timing.steps();
+    let at = cell_point(&h, 0, 1);
+    right_click(&mut h, at);
+    assert!(h.state().timing.empty_inputs(&h.state().circuit).is_empty());
+    let old = h.state().timing.explanation_lines(0, 1).unwrap().join("\n");
+    assert!(old.contains("input 2: nothing wired here"), "{old}");
+    let new = h
+        .state()
+        .timing
+        .explanation_lines(0, steps - 1)
+        .unwrap()
+        .join("\n");
+    assert!(new.contains("input 2: wire from B carries 0"), "{new}");
+    assert!(!new.contains("nothing wired"), "{new}");
+}
+
+#[test]
+fn edits_are_described_in_words() {
+    use logic_sim::circuit::{Circuit, InputPin, OutputPin, Pin};
+    use logic_sim::explain::describe_edit;
+
+    let mut c = Circuit::new();
+    let a = c.add(ComponentKind::Switch, pos2(0.0, 0.0));
+    let b = c.add(ComponentKind::Switch, pos2(0.0, 100.0));
+    let and = c.add(ComponentKind::And, pos2(100.0, 0.0));
+    let wire = |c: &mut Circuit, from: ComponentId, to: ComponentId, index: usize| {
+        c.connect(
+            Pin::Output(OutputPin {
+                component: from,
+                index: 0,
+            }),
+            Pin::Input(InputPin {
+                component: to,
+                index,
+            }),
+        )
+        .unwrap();
+    };
+    wire(&mut c, a, and, 0);
+    let before = c.clone();
+    assert_eq!(describe_edit(&before, &c), None);
+
+    wire(&mut c, b, and, 1);
+    assert_eq!(
+        describe_edit(&before, &c).as_deref(),
+        Some("Added a wire from B into AND 1 input 2")
+    );
+    let wired = c.clone();
+
+    wire(&mut c, b, and, 0);
+    assert_eq!(
+        describe_edit(&wired, &c).as_deref(),
+        Some("Rewired AND 1 input 1 from A to B")
+    );
+
+    let mut cut = wired.clone();
+    cut.disconnect(InputPin {
+        component: and,
+        index: 1,
+    });
+    assert_eq!(
+        describe_edit(&wired, &cut).as_deref(),
+        Some("Cut the wire from B into AND 1 input 2")
+    );
+
+    let mut deleted = wired.clone();
+    deleted.remove(b);
+    assert_eq!(
+        describe_edit(&wired, &deleted).as_deref(),
+        Some("Deleted B and its wires")
+    );
 }

@@ -55,11 +55,15 @@ If the file you name doesn't exist yet, you get an empty canvas and Save writes 
   with time running left to right. Pick them from the Signals menu, or right-click a part
   and choose Show in timing diagram (flip-flops offer Q and Q' separately; lamps show
   whether they are lit). One column is one step: an edge of a running clock, a click that
-  steps a clock, or a click that flips a switch, so two clock edges make a full period. The
+  steps a clock, a click that flips a switch, or an edit that changes the wiring, so two clock
+  edges make a full period. The
   newest column is on the right and the diagram moves along as steps arrive. A signal
   picked later starts at the step it was picked; the × beside a row removes it, and Clear
-  starts the diagram over from the circuit as it is now. Rewiring or undoing only corrects
-  the newest column. The diagram isn't saved and empties when you open another circuit or
+  starts the diagram over from the circuit as it is now. Rewiring (adding, replacing or removing a wire, deleting a part, undoing any of those) adds a
+  column of its own even if no clock stepped, so you can compare the moment before the edit
+  with the moment after. Those columns are marked with a purple diamond in the step
+  numbers; hover it to read what the edit did ("Cut the wire from A into XOR 1 input 1"), and
+  the why panel says it too for that step. Moving parts or undoing a switch flip only corrects the newest column. The diagram isn't saved and empties when you open another circuit or
   start a new one.
   To look back, drag the diagram sideways or scroll over it; the view then stays put while
   new steps arrive, and Latest (or scrolling back to the end) follows the newest step again.
@@ -67,8 +71,24 @@ If the file you name doesn't exist yet, you get an empty canvas and Save writes 
   newest, as a picture for a report: dark lines on white, with each signal's name and the
   step numbers (every step when they fit, otherwise every 2nd, 5th, 10th, …, with a
   grid line at every step). It doesn't depend on how you have zoomed or scrolled. Placed
-  markers are drawn too, with their steps and the distance between them. The suggested file
+  markers are drawn too, with their steps and the distance between them. Wiring edits are
+  drawn as a dashed line down the step they made, tagged E1, E2, … with a diamond; a key
+  under the rows lists each tag with its step and what changed ("E1  Step 3: Cut the wire
+  from A into XOR 1 input 1"), and the picture grows wider if the key needs the room. The
+  suggested file
   name comes from the circuit's file, such as `counter-timing.png`.
+  **Why a step has its level:** right-click a step on a row (a left click only places a
+  marker, and a right-click leaves your A and B markers where they are). A panel above the
+  diagram says why that signal was high or low then: the gate that drives it (a lamp goes on
+  to the gate wired to it), what each input read and where it comes from. Click one of the
+  inputs to follow it back to the signal wired to it, at the same step, and so on back
+  through the gates; the "Followed back" line above the explanation lets you step back to
+  any signal on the way. Each input says whether a wire carries it ("wire from A carries 0")
+  or nothing is wired to the pin ("nothing wired here, so it reads 0"); an empty pin is shown
+  in orange and gets an orange ring on the canvas while it is in the panel (and only while it
+  still has no wire). For a flip-flop it shows the inputs it sampled at the clock edge
+  that set its bit, and the step of that edge. The diagram keeps the circuit as it was at
+  every step, so this stays right after the circuit runs on or you rewire it; × closes the panel.
   Ctrl+scroll, a pinch, or the − and + buttons zoom around the pointer, and Fit zooms so every
   step is across the panel.
   Add bus makes a row that shows several signals as one number, like the count on a lab
