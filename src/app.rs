@@ -18,6 +18,7 @@ const SAVE_AS: KeyboardShortcut =
     KeyboardShortcut::new(Modifiers::COMMAND.plus(Modifiers::SHIFT), Key::S);
 const QUIT: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::Q);
 const FILE_FILTER: &str = "Circuits";
+const MAX_NAME_CHARS: usize = 24;
 
 const WIRE_HIT_DISTANCE: f32 = 5.0;
 
@@ -37,6 +38,8 @@ pub enum Selection {
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Hit {
     Pin(Pin),
+    /// The name above a switch or lamp.
+    Label(ComponentId),
     Body(ComponentId),
     Wire(InputPin),
 }
@@ -66,6 +69,13 @@ enum UnsavedChoice {
     Cancel,
 }
 
+struct Rename {
+    id: ComponentId,
+    text: String,
+    /// Set until the text box has been shown once and given focus.
+    just_started: bool,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Drag {
     None,
@@ -83,6 +93,7 @@ pub struct LogicSimApp {
     /// What was under the pointer when the context menu was opened, and where.
     context: Option<(Option<Hit>, Pos2)>,
     canvas_rect: Rect,
+    rename: Option<Rename>,
 
     path: Option<PathBuf>,
     saved_revision: u64,
@@ -104,6 +115,7 @@ impl Default for LogicSimApp {
             drag: Drag::None,
             context: None,
             canvas_rect: Rect::NOTHING,
+            rename: None,
             path: None,
             saved_revision: 0,
             file_dialog: FileDialog::new()
@@ -249,6 +261,7 @@ impl LogicSimApp {
     }
 
     fn request(&mut self, action: Discard) {
+        self.finish_rename(true);
         if self.has_unsaved_changes() {
             self.unsaved_prompt = Some(action);
         } else {
@@ -274,6 +287,7 @@ impl LogicSimApp {
     }
 
     fn save(&mut self, then: Option<Discard>) {
+        self.finish_rename(true);
         match self.path.clone() {
             Some(path) => {
                 if self.save_as(path)
@@ -287,6 +301,7 @@ impl LogicSimApp {
     }
 
     fn show_save_dialog(&mut self, then: Option<Discard>) {
+        self.finish_rename(true);
         self.point_dialog_at_current_folder();
         let name = match &self.path {
             Some(_) => self.file_name(),
@@ -528,7 +543,7 @@ impl LogicSimApp {
 
     fn delete(&mut self, hit: Hit) {
         match hit {
-            Hit::Body(id) => self.circuit.remove(id),
+            Hit::Body(id) | Hit::Label(id) => self.circuit.remove(id),
             Hit::Pin(pin) => self.circuit.remove(pin.component()),
             Hit::Wire(to) => self.circuit.disconnect(to),
         }
@@ -558,6 +573,15 @@ impl LogicSimApp {
     fn hit(&self, p: Pos2) -> Option<Hit> {
         if let Some(pin) = self.hit_pin(p) {
             return Some(Hit::Pin(pin));
+        }
+        if let Some(c) = self
+            .circuit
+            .components()
+            .iter()
+            .rev()
+            .find(|c| layout::label_rect(c).is_some_and(|r| r.contains(p)))
+        {
+            return Some(Hit::Label(c.id));
         }
         // Later components are drawn on top, so they win.
         if let Some(c) = self
@@ -608,7 +632,7 @@ impl LogicSimApp {
         let pointer = response.hover_pos().map(|p| self.to_canvas(p));
         let hovered = pointer.and_then(|p| self.hit(p));
 
-        if !self.modal_open() {
+        if !self.modal_open() && self.rename.is_none() {
             self.handle_keys(ui);
         }
         self.handle_pointer(ui, &response, hovered);
@@ -631,17 +655,22 @@ impl LogicSimApp {
 
         self.set_cursor(ui, hovered);
         self.paint(&painter, pointer, highlighted_pin);
+        self.rename_ui(ui);
 
         response.context_menu(|ui| self.context_menu(ui));
     }
 
     fn handle_keys(&mut self, ui: &Ui) {
-        let (escape, delete) = ui.input(|i| {
+        let (escape, delete, rename) = ui.input(|i| {
             (
                 i.key_pressed(Key::Escape),
                 i.key_pressed(Key::Delete) || i.key_pressed(Key::Backspace),
+                i.key_pressed(Key::F2),
             )
         });
+        if rename && let Some(Selection::Component(id)) = self.selection {
+            self.start_rename(id);
+        }
         if escape {
             self.tool = Tool::Select;
             self.drag = Drag::None;
@@ -659,7 +688,7 @@ impl LogicSimApp {
                 .map(|p| self.to_canvas(p));
             self.drag = match start.and_then(|p| Some((p, self.hit(p)?))) {
                 Some((_, Hit::Pin(from))) if self.tool == Tool::Select => Drag::Wiring { from },
-                Some((p, Hit::Body(id))) => {
+                Some((p, Hit::Body(id) | Hit::Label(id))) => {
                     let pos = self.circuit.component(id).map_or(p, |c| c.pos);
                     self.selection = Some(Selection::Component(id));
                     Drag::Moving { id, grab: p - pos }
@@ -714,12 +743,27 @@ impl LogicSimApp {
                             self.circuit.toggle_switch(id);
                             Some(Selection::Component(id))
                         }
+                        Some(Hit::Label(id)) => Some(Selection::Component(id)),
                         Some(Hit::Pin(pin)) => Some(Selection::Component(pin.component())),
                         Some(Hit::Wire(to)) => Some(Selection::Wire(to)),
                         None => None,
                     };
                 }
             }
+        }
+
+        // A quick click just before the double-click makes egui count a
+        // triple-click, which should rename too.
+        let multi_click = ui.input(|i| {
+            i.pointer.button_double_clicked(PointerButton::Primary)
+                || i.pointer.button_triple_clicked(PointerButton::Primary)
+        });
+        if response.clicked()
+            && multi_click
+            && self.tool == Tool::Select
+            && let Some(Hit::Label(id)) = hovered
+        {
+            self.start_rename(id);
         }
 
         if response.secondary_clicked()
@@ -736,9 +780,16 @@ impl LogicSimApp {
         };
         match hit {
             Some(hit) => {
+                if let Hit::Body(id) | Hit::Label(id) = hit
+                    && self.can_rename(id)
+                    && ui.button("Rename\u{2026}").clicked()
+                {
+                    self.start_rename(id);
+                    self.context = None;
+                }
                 let what = match hit {
                     Hit::Wire(_) => "Delete wire",
-                    Hit::Body(_) | Hit::Pin(_) => "Delete part",
+                    Hit::Body(_) | Hit::Label(_) | Hit::Pin(_) => "Delete part",
                 };
                 if ui.button(what).clicked() {
                     self.delete(hit);
@@ -776,10 +827,101 @@ impl LogicSimApp {
                 CursorIcon::PointingHand
             }
             (_, _, Some(Hit::Body(_))) => CursorIcon::Grab,
+            (_, _, Some(Hit::Label(_))) => CursorIcon::Text,
             (_, _, Some(Hit::Wire(_))) => CursorIcon::PointingHand,
             _ => return,
         };
         ui.ctx().set_cursor_icon(icon);
+    }
+
+    fn can_rename(&self, id: ComponentId) -> bool {
+        self.circuit
+            .component(id)
+            .is_some_and(|c| layout::label_rect(c).is_some())
+    }
+
+    /// Opens a text box over the name of a switch or lamp.
+    pub fn start_rename(&mut self, id: ComponentId) {
+        if !self.can_rename(id) {
+            return;
+        }
+        self.finish_rename(true);
+        let text = self
+            .circuit
+            .component(id)
+            .map(|c| c.label.clone())
+            .unwrap_or_default();
+        self.selection = Some(Selection::Component(id));
+        self.rename = Some(Rename {
+            id,
+            text,
+            just_started: true,
+        });
+    }
+
+    /// The part whose name is being edited, if any.
+    pub fn renaming(&self) -> Option<ComponentId> {
+        self.rename.as_ref().map(|r| r.id)
+    }
+
+    /// Closes the rename box, applying the new name if `keep` is set. A
+    /// blank name leaves the old one in place.
+    fn finish_rename(&mut self, keep: bool) {
+        let Some(rename) = self.rename.take() else {
+            return;
+        };
+        let name = rename.text.trim();
+        if keep && !name.is_empty() {
+            self.circuit.set_label(rename.id, name);
+        }
+    }
+
+    fn rename_ui(&mut self, ui: &mut Ui) {
+        let origin = self.origin();
+        let Some(rename) = &mut self.rename else {
+            return;
+        };
+        let Some(label) = self
+            .circuit
+            .component(rename.id)
+            .and_then(layout::label_rect)
+        else {
+            self.rename = None;
+            return;
+        };
+        let rect = Rect::from_center_size(
+            label.center() + origin,
+            Vec2::new(label.width().max(90.0), 22.0),
+        );
+        let id = egui::Id::unique(("rename", rename.id));
+        let output = ui
+            .scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
+                egui::TextEdit::singleline(&mut rename.text)
+                    .id(id)
+                    .char_limit(MAX_NAME_CHARS)
+                    .align(egui::Align2::CENTER_CENTER)
+                    .desired_width(rect.width())
+                    .show(ui)
+            })
+            .inner;
+        output
+            .response
+            .widget_info(|| egui::WidgetInfo::labeled(egui::Role::TextInput, true, "Name"));
+
+        if rename.just_started {
+            rename.just_started = false;
+            output.response.request_focus();
+            let mut state = output.state;
+            state
+                .cursor
+                .set_char_range(Some(egui::text_selection::CCursorRange::select_all_str(
+                    &rename.text,
+                )));
+            state.store(ui.ctx(), id);
+        } else if output.response.lost_focus() {
+            let cancelled = ui.input(|i| i.key_pressed(Key::Escape));
+            self.finish_rename(!cancelled);
+        }
     }
 
     fn paint(&self, painter: &Painter, pointer: Option<Pos2>, highlighted_pin: Option<Pin>) {

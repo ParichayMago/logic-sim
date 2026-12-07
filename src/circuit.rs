@@ -230,8 +230,11 @@ impl Circuit {
     }
 
     pub fn set_label(&mut self, id: ComponentId, label: impl Into<String>) {
-        if let Some(c) = self.component_mut(id) {
-            c.label = label.into();
+        let label = label.into();
+        if let Some(c) = self.component_mut(id)
+            && c.label != label
+        {
+            c.label = label;
             self.revision += 1;
         }
     }
@@ -548,6 +551,7 @@ mod tests {
         let r = c.revision();
         c.move_to(a, Pos2::ZERO);
         c.set_switch(a, false);
+        c.set_label(a, "A");
         c.simulate();
         assert_eq!(c.revision(), r, "no-op edits don't count");
         c.toggle_switch(a);

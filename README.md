@@ -24,7 +24,10 @@ If the file you name doesn't exist yet, you get an empty canvas and Save writes 
   there are unsaved changes. New, Open, Quit and closing the window ask before throwing
   changes away.
 
-Switches are named A, B, C, … and lamps Y1, Y2, … in the order you place them.
+- **Rename a switch or lamp:** double-click its name, right-click it and pick Rename, or
+  select it and press F2. Enter or clicking elsewhere keeps the new name; Esc cancels.
+
+New switches are named A, B, C, … and lamps Y1, Y2, … in the order you place them.
 
 The simulation settles the circuit after every change. Feedback loops that settle, such as
 an SR latch built from two NOR gates, hold their state; a loop that never settles (a NOT

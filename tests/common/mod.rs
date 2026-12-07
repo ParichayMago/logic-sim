@@ -11,6 +11,10 @@ use logic_sim::layout;
 
 pub type H = Harness<'static, LogicSimApp>;
 
+/// A realistic frame time, so two clicks a couple of frames apart count as a
+/// double-click.
+const STEP_DT: f32 = 1.0 / 60.0;
+
 pub fn harness() -> H {
     harness_for(LogicSimApp::default())
 }
@@ -18,6 +22,7 @@ pub fn harness() -> H {
 pub fn harness_for(app: LogicSimApp) -> H {
     let mut h = Harness::builder()
         .with_size([900.0, 600.0])
+        .with_step_dt(STEP_DT)
         .build_ui_state(|ui, app: &mut LogicSimApp| app.show(ui), app);
     h.run();
     h
@@ -28,6 +33,7 @@ pub fn harness_for(app: LogicSimApp) -> H {
 pub fn harness_with_file_dialog(app: LogicSimApp) -> H {
     let mut h = Harness::builder()
         .with_size([900.0, 600.0])
+        .with_step_dt(STEP_DT)
         .with_accessibility_check(false)
         .build_ui_state(|ui, app: &mut LogicSimApp| app.show(ui), app);
     h.run();
@@ -106,4 +112,30 @@ pub fn build_xor_lab(h: &mut H) -> XorLab {
     drag(h, output_pin(h, gate), input_pin(h, lamp, 0));
     assert_eq!(h.state().circuit.wires().len(), 3);
     XorLab { a, b, gate, lamp }
+}
+
+pub fn label_center(h: &H, id: ComponentId) -> Pos2 {
+    let c = h.state().circuit.component(id).unwrap();
+    h.state().to_screen(layout::label_rect(c).unwrap().center())
+}
+
+pub fn label(h: &H, id: ComponentId) -> String {
+    h.state().circuit.component(id).unwrap().label.clone()
+}
+
+pub fn double_click_at(h: &mut H, p: Pos2) {
+    h.hover_at(p);
+    h.run();
+    for _ in 0..2 {
+        h.drag_at(p);
+        h.step();
+        h.event(egui::Event::PointerButton {
+            pos: p,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: Default::default(),
+        });
+        h.step();
+    }
+    h.run();
 }

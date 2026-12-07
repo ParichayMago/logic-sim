@@ -3,8 +3,9 @@
 mod common;
 
 use common::*;
+use egui::accesskit::Role;
 use egui::{Key, pos2};
-use egui_kittest::kittest::Queryable;
+use egui_kittest::kittest::{By, Queryable};
 use logic_sim::app::Selection;
 use logic_sim::circuit::{ComponentKind, InputPin, OutputPin};
 
@@ -192,4 +193,151 @@ fn sr_latch_from_two_nor_gates() {
     assert_eq!(flip(&mut h, r), (false, true), "R on: reset");
     assert_eq!(flip(&mut h, r), (false, true), "R off: Q holds");
     assert!(h.state().circuit.is_stable());
+}
+
+fn name_box(h: &H) -> egui_kittest::Node<'_> {
+    h.get(By::new().role(Role::TextInput).label("Name"))
+}
+
+#[test]
+fn double_click_a_name_to_rename_it() {
+    let mut h = harness();
+    let s = place(&mut h, ComponentKind::Switch, pos2(100.0, 100.0));
+    let saved = h.state().circuit.revision();
+    let at = label_center(&h, s);
+    double_click_at(&mut h, at);
+    assert_eq!(h.state().renaming(), Some(s));
+    assert_eq!(name_box(&h).value().as_deref(), Some("A"));
+
+    // The old name starts selected, so typing replaces it.
+    name_box(&h).type_text("S");
+    h.run();
+    h.key_press(Key::Enter);
+    h.run();
+    assert_eq!(h.state().renaming(), None);
+    assert_eq!(label(&h, s), "S");
+    assert!(h.state().circuit.revision() > saved);
+    assert!(
+        !h.state().circuit.component(s).unwrap().switch_on,
+        "clicking a name doesn't flip the switch"
+    );
+}
+
+#[test]
+fn escape_or_a_blank_name_keeps_the_old_name() {
+    let mut h = harness();
+    let y = place(&mut h, ComponentKind::Lamp, pos2(200.0, 100.0));
+    let at = label_center(&h, y);
+
+    double_click_at(&mut h, at);
+    name_box(&h).type_text("Q");
+    h.run();
+    h.key_press(Key::Escape);
+    h.run();
+    assert_eq!(h.state().renaming(), None);
+    assert_eq!(label(&h, y), "Y1");
+    assert_eq!(
+        h.state().selection,
+        Some(Selection::Component(y)),
+        "Esc only closed the box"
+    );
+
+    double_click_at(&mut h, at);
+    name_box(&h).set_text_value_accesskit("   ");
+    h.run();
+    h.key_press(Key::Enter);
+    h.run();
+    assert_eq!(label(&h, y), "Y1");
+}
+
+#[test]
+fn clicking_away_keeps_the_new_name() {
+    let mut h = harness();
+    let y = place(&mut h, ComponentKind::Lamp, pos2(200.0, 100.0));
+    let at = label_center(&h, y);
+    double_click_at(&mut h, at);
+    name_box(&h).type_text("Q'");
+    h.run();
+    let empty = h.state().to_screen(pos2(400.0, 400.0));
+    click_at(&mut h, empty);
+    assert_eq!(h.state().renaming(), None);
+    assert_eq!(label(&h, y), "Q'");
+}
+
+#[test]
+fn rename_from_the_context_menu_and_with_f2() {
+    let mut h = harness();
+    let r = place(&mut h, ComponentKind::Switch, pos2(100.0, 100.0));
+    let q = place(&mut h, ComponentKind::Lamp, pos2(300.0, 100.0));
+    let gate = place(&mut h, ComponentKind::Nor, pos2(200.0, 250.0));
+
+    let at = body_center(&h, r);
+    h.hover_at(at);
+    h.run();
+    for pressed in [true, false] {
+        h.event(egui::Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Secondary,
+            pressed,
+            modifiers: Default::default(),
+        });
+        h.run();
+    }
+    h.get_by_label("Rename\u{2026}").click();
+    h.run();
+    name_box(&h).type_text("R");
+    h.run();
+    h.key_press(Key::Enter);
+    h.run();
+    assert_eq!(label(&h, r), "R");
+
+    let at = body_center(&h, q);
+    click_at(&mut h, at);
+    h.key_press(Key::F2);
+    h.run();
+    name_box(&h).type_text("Q");
+    h.run();
+    h.key_press(Key::Enter);
+    h.run();
+    assert_eq!(label(&h, q), "Q");
+
+    // Gates have no name to edit.
+    let at = body_center(&h, gate);
+    click_at(&mut h, at);
+    h.key_press(Key::F2);
+    h.run();
+    assert_eq!(h.state().renaming(), None);
+}
+
+#[test]
+fn dragging_a_name_moves_its_part() {
+    let mut h = harness();
+    let s = place(&mut h, ComponentKind::Switch, pos2(100.0, 100.0));
+    let before = h.state().circuit.component(s).unwrap().pos;
+    let from = label_center(&h, s);
+    drag(&mut h, from, from + egui::vec2(40.0, 20.0));
+    assert_eq!(
+        h.state().circuit.component(s).unwrap().pos,
+        before + egui::vec2(40.0, 20.0)
+    );
+    assert_eq!(h.state().renaming(), None);
+}
+
+#[test]
+fn double_click_right_after_another_click_still_renames() {
+    let mut h = harness();
+    let y = place(&mut h, ComponentKind::Lamp, pos2(200.0, 100.0));
+    let at = label_center(&h, y);
+    // egui reports this as a triple-click.
+    h.drag_at(at);
+    h.step();
+    h.event(egui::Event::PointerButton {
+        pos: at,
+        button: egui::PointerButton::Primary,
+        pressed: false,
+        modifiers: Default::default(),
+    });
+    h.step();
+    double_click_at(&mut h, at);
+    assert_eq!(h.state().renaming(), Some(y));
 }

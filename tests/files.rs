@@ -218,3 +218,22 @@ fn relative_start_path_is_made_absolute() {
     );
     assert_eq!(app.error(), None);
 }
+
+#[test]
+fn ctrl_s_while_renaming_saves_the_new_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("latch.json");
+    let mut h = harness_for(LogicSimApp::open_file(&path));
+    let s = place(&mut h, ComponentKind::Switch, egui::pos2(100.0, 100.0));
+    let at = label_center(&h, s);
+    double_click_at(&mut h, at);
+    h.get(By::new().role(Role::TextInput).label("Name"))
+        .type_text("S");
+    h.run();
+
+    h.key_press_modifiers(Modifiers::COMMAND, Key::S);
+    h.run();
+    let saved = LogicSimApp::open_file(&path);
+    assert_eq!(saved.circuit.components()[0].label, "S");
+    assert!(!h.state().has_unsaved_changes());
+}

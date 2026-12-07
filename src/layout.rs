@@ -22,6 +22,15 @@ pub fn body_rect(c: &Component) -> Rect {
     Rect::from_min_size(c.pos, body_size(c.kind))
 }
 
+/// Where a switch's or lamp's name sits, above its body. Gates have no name.
+pub fn label_rect(c: &Component) -> Option<Rect> {
+    matches!(c.kind, ComponentKind::Switch | ComponentKind::Lamp).then(|| {
+        let r = body_rect(c);
+        let width = (c.label.chars().count() as f32 * 8.0 + 8.0).max(30.0);
+        Rect::from_center_size(pos2(r.center().x, r.top() - 11.0), vec2(width, 18.0))
+    })
+}
+
 pub fn snap(p: Pos2) -> Pos2 {
     pos2((p.x / GRID).round() * GRID, (p.y / GRID).round() * GRID)
 }
