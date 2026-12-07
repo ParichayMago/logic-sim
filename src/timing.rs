@@ -25,6 +25,7 @@ const ROW_HEIGHT: f32 = 34.0;
 const AXIS_HEIGHT: f32 = 18.0;
 const LABEL_WIDTH: f32 = 150.0;
 const REMOVE_SIZE: f32 = 18.0;
+const FORMAT_WIDTH: f32 = 34.0;
 const MARKER_COLORS: [Color32; 2] = [
     Color32::from_rgb(255, 170, 60),
     Color32::from_rgb(110, 170, 255),
@@ -73,8 +74,27 @@ impl Source {
     }
 }
 
+/// How a bus's number is written.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum BusFormat {
+    #[default]
+    Decimal,
+    /// Base 2 with a digit for every bit, so 1 on three bits is `001`.
+    Binary,
+}
+
+impl BusFormat {
+    pub fn other(self) -> Self {
+        match self {
+            BusFormat::Decimal => BusFormat::Binary,
+            BusFormat::Binary => BusFormat::Decimal,
+        }
+    }
+}
+
 struct Trace {
     source: Source,
+    format: BusFormat,
     /// One entry per column; `None` before the row was added.
     values: Vec<Option<u32>>,
 }
@@ -84,6 +104,8 @@ pub struct SnapshotRow {
     pub name: String,
     /// 1 for a signal, more for a bus.
     pub bits: usize,
+    /// How to write a bus's number.
+    pub format: BusFormat,
     /// The value in every kept column, oldest first.
     pub values: Vec<Option<u32>>,
 }
@@ -264,6 +286,7 @@ impl Timing {
                 .map(|t| SnapshotRow {
                     name: t.source.name(circuit).unwrap_or_default(),
                     bits: t.source.bits(),
+                    format: t.format,
                     values: t.values.clone(),
                 })
                 .collect(),
@@ -333,7 +356,7 @@ impl Timing {
         if self.contains(pin) {
             return;
         }
-        self.add_source(circuit, Source::Signal(pin));
+        self.add_source(circuit, Source::Signal(pin), BusFormat::default());
     }
 
     /// Adds a row that shows `bits` as a number, the first signal being the top
@@ -341,11 +364,11 @@ impl Timing {
     /// nothing if the same bus is there already.
     pub fn add_bus(&mut self, circuit: &Circuit, bits: Vec<OutputPin>) {
         if bits.len() >= 2 && bits.len() <= MAX_BUS_BITS {
-            self.add_source(circuit, Source::Bus(bits));
+            self.add_source(circuit, Source::Bus(bits), BusFormat::default());
         }
     }
 
-    fn add_source(&mut self, circuit: &Circuit, source: Source) {
+    fn add_source(&mut self, circuit: &Circuit, source: Source, format: BusFormat) {
         if self.traces.iter().any(|t| t.source == source) {
             return;
         }
@@ -355,11 +378,32 @@ impl Timing {
         self.start_if_empty();
         let mut values = vec![None; self.kept];
         *values.last_mut().unwrap() = Some(value);
-        self.traces.push(Trace { source, values });
+        self.traces.push(Trace {
+            source,
+            format,
+            values,
+        });
     }
 
     pub fn remove(&mut self, pin: OutputPin) {
         self.traces.retain(|t| t.source != Source::Signal(pin));
+    }
+
+    /// How the bus in this row (counting from the top) is written.
+    pub fn bus_format(&self, row: usize) -> Option<BusFormat> {
+        self.traces
+            .get(row)
+            .filter(|t| t.source.bits() > 1)
+            .map(|t| t.format)
+    }
+
+    /// Chooses how the bus in this row is written. Signals ignore it.
+    pub fn set_bus_format(&mut self, row: usize, format: BusFormat) {
+        if let Some(t) = self.traces.get_mut(row)
+            && t.source.bits() > 1
+        {
+            t.format = format;
+        }
     }
 
     /// Removes the row at this position, counting from the top.
@@ -431,9 +475,13 @@ impl Timing {
         self.left = 0.0;
         self.follow = true;
         self.markers = [None; 2];
-        let sources: Vec<Source> = self.traces.drain(..).map(|t| t.source).collect();
-        for source in sources {
-            self.add_source(circuit, source);
+        let rows: Vec<_> = self
+            .traces
+            .drain(..)
+            .map(|t| (t.source, t.format))
+            .collect();
+        for (source, format) in rows {
+            self.add_source(circuit, source, format);
         }
     }
 
@@ -616,7 +664,7 @@ impl Timing {
                     .enumerate()
                     .map(|(row, t)| {
                         let name = t.source.name(circuit).unwrap_or_default();
-                        let value = value_text(t.source.bits(), self.value_at(row, step));
+                        let value = value_text(t.source.bits(), t.format, self.value_at(row, step));
                         format!("{name}={value}")
                     })
                     .collect();
@@ -770,6 +818,7 @@ impl Timing {
         }
 
         let mut remove = None;
+        let mut flip_format = None;
         for (row, trace) in self.traces.iter().enumerate() {
             let y0 = top + row as f32 * ROW_HEIGHT;
             let high_y = y0 + 8.0;
@@ -781,9 +830,15 @@ impl Timing {
             );
 
             let name = trace.source.name(circuit).unwrap_or_default();
+            let is_bus = trace.source.bits() > 1;
+            let buttons_width = if is_bus {
+                REMOVE_SIZE + FORMAT_WIDTH + 8.0
+            } else {
+                REMOVE_SIZE + 6.0
+            };
             let label_clip = Rect::from_min_max(
                 Pos2::new(rect.left(), y0),
-                Pos2::new(plot_left - REMOVE_SIZE - 6.0, y0 + ROW_HEIGHT),
+                Pos2::new(plot_left - buttons_width, y0 + ROW_HEIGHT),
             );
             painter.with_clip_rect(label_clip).text(
                 Pos2::new(rect.left() + 4.0, y0 + ROW_HEIGHT / 2.0),
@@ -801,6 +856,30 @@ impl Timing {
                 .on_hover_text(format!("Remove {name} from the diagram"));
             if button.clicked() {
                 remove = Some(row);
+            }
+            if is_bus {
+                let area = Rect::from_center_size(
+                    Pos2::new(
+                        plot_left - REMOVE_SIZE - 8.0 - FORMAT_WIDTH / 2.0,
+                        y0 + ROW_HEIGHT / 2.0,
+                    ),
+                    vec2(FORMAT_WIDTH, REMOVE_SIZE),
+                );
+                let text = match trace.format {
+                    BusFormat::Decimal => "dec",
+                    BusFormat::Binary => "bin",
+                };
+                let tip = match trace.format {
+                    BusFormat::Decimal => "Written in decimal. Click to write it in binary.",
+                    BusFormat::Binary => "Written in binary. Click to write it in decimal.",
+                };
+                if ui
+                    .put(area, egui::Button::new(text).small())
+                    .on_hover_text(tip)
+                    .clicked()
+                {
+                    flip_format = Some(row);
+                }
             }
 
             let stroke = Stroke::new(2.0, ink);
@@ -823,10 +902,14 @@ impl Timing {
                         ],
                         stroke,
                     ));
-                    let text = run.value.to_string();
-                    let galley = plot.layout_no_wrap(text, FontId::proportional(13.0), ink);
+                    let text = value_text(trace.source.bits(), trace.format, Some(run.value));
                     let room = (b - a) - 2.0 * slant - 4.0;
-                    if galley.size().x <= room {
+                    // The biggest size that fits; binary digits need more room.
+                    let galley = [13.0, 11.0, 9.0]
+                        .into_iter()
+                        .map(|size| plot.layout_no_wrap(text.clone(), FontId::monospace(size), ink))
+                        .find(|g| g.size().x <= room);
+                    if let Some(galley) = galley {
                         let at = Pos2::new((a + b) / 2.0, mid) - galley.size() / 2.0;
                         plot.rect_filled(
                             Rect::from_min_size(at, galley.size()).expand2(vec2(2.0, 0.0)),
@@ -889,11 +972,16 @@ impl Timing {
                     &plot,
                     Pos2::new(edge, top + row as f32 * ROW_HEIGHT + ROW_HEIGHT / 2.0),
                     align,
-                    value_text(trace.source.bits(), value),
+                    value_text(trace.source.bits(), trace.format, value),
                     color,
                     panel,
                 );
             }
+        }
+        if let Some(row) = flip_format
+            && let Some(format) = self.bus_format(row)
+        {
+            self.set_bus_format(row, format.other());
         }
         if let Some(row) = remove {
             self.remove_row(row);
@@ -901,12 +989,14 @@ impl Timing {
     }
 }
 
-/// A row's value as text: 0 or 1 for a signal, the number for a bus, a dash
-/// where the row wasn't recorded.
-pub fn value_text(bits: usize, value: Option<u32>) -> String {
-    match (bits, value) {
-        (_, None) => "\u{2013}".to_owned(),
-        (_, Some(v)) => v.to_string(),
+/// A row's value as text: 0 or 1 for a signal, the number for a bus written
+/// as `format` says, a dash where the row wasn't recorded.
+pub fn value_text(bits: usize, format: BusFormat, value: Option<u32>) -> String {
+    match (bits, format, value) {
+        (_, _, None) => "\u{2013}".to_owned(),
+        (1, _, Some(v)) => v.to_string(),
+        (_, BusFormat::Decimal, Some(v)) => v.to_string(),
+        (bits, BusFormat::Binary, Some(v)) => format!("{v:0bits$b}"),
     }
 }
 

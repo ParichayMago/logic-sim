@@ -29,6 +29,11 @@ const LABEL_GAP: f32 = 28.0;
 const MAX_PLOT_WIDTH: f32 = 2600.0;
 const PREFERRED_PLOT_WIDTH: f32 = 1600.0;
 const MAX_COLUMN_WIDTH: f32 = 80.0;
+/// Sizes a bus's number is tried at, biggest first.
+const BUS_TEXT_SIZES: [f32; 5] = [NAME_SIZE, 22.0, 19.0, 16.0, 14.0];
+const MIN_SLANT: f32 = 4.0;
+const MAX_SLANT: f32 = 14.0;
+const BUS_TEXT_PADDING: f32 = 8.0;
 
 pub struct Picture {
     pub width: u32,
@@ -199,8 +204,30 @@ pub fn render(snapshot: &Snapshot) -> (Picture, Geometry) {
     while columns as f32 * needed / label_every as f32 > MAX_PLOT_WIDTH {
         label_every = nice_interval(label_every as f32 + 1.0);
     }
+    // A bus's numbers need room too. Judge by the shortest stretch that has both
+    // ends in view, and widen the columns for it as far as the picture may grow.
+    let smallest = BUS_TEXT_SIZES[BUS_TEXT_SIZES.len() - 1];
+    let bus_need = snapshot
+        .rows
+        .iter()
+        .filter(|r| r.bits > 1)
+        .filter_map(|r| {
+            let runs = timing::runs(&r.values);
+            let inner = runs.get(1..runs.len().saturating_sub(1))?;
+            let shortest = inner.iter().map(|run| run.end - run.start).min()?;
+            let widest = inner
+                .iter()
+                .map(|run| timing::value_text(r.bits, r.format, Some(run.value)))
+                .map(|t| text_width(&font, smallest, &t))
+                .fold(0.0, f32::max);
+            // The 3 is the gap kept between neighbouring shapes.
+            Some((widest + BUS_TEXT_PADDING + 2.0 * MIN_SLANT + 3.0) / shortest as f32)
+        })
+        .fold(0.0, f32::max)
+        .min(MAX_PLOT_WIDTH / columns as f32);
     let column_width = (PREFERRED_PLOT_WIDTH / columns as f32)
         .max(needed / label_every as f32)
+        .max(bus_need)
         .min(MAX_COLUMN_WIDTH);
 
     let has_markers = snapshot.markers.iter().any(Option::is_some);
@@ -285,12 +312,18 @@ pub fn render(snapshot: &Snapshot) -> (Picture, Geometry) {
                     geometry.column_left(run.start),
                     geometry.column_left(run.end),
                 );
-                let slant = ((b - a) / 3.0).min(14.0);
                 // A little inside the run, so neighbouring shapes never touch.
                 let (a, b) = (a + 1.5, b - 1.5);
-                let top_edge = (a + slant, high);
+                let text = timing::value_text(data.bits, data.format, Some(run.value));
+                // The biggest number that fits, then as much slant as is left.
+                let fit = BUS_TEXT_SIZES.into_iter().find_map(|size| {
+                    let w = text_width(&font, size, &text);
+                    let slant = ((b - a - w - BUS_TEXT_PADDING) / 2.0).min(MAX_SLANT);
+                    (slant >= MIN_SLANT.min((b - a) / 3.0)).then_some((size, w, slant))
+                });
+                let slant = fit.map_or(((b - a) / 3.0).min(MAX_SLANT), |(_, _, slant)| slant);
                 let corners = [
-                    top_edge,
+                    (a + slant, high),
                     (b - slant, high),
                     (b, mid),
                     (b - slant, low),
@@ -301,17 +334,10 @@ pub fn render(snapshot: &Snapshot) -> (Picture, Geometry) {
                     let next = corners[(i + 1) % corners.len()];
                     picture.line(corners[i], next, LINE, BLACK);
                 }
-                let text = run.value.to_string();
-                let w = text_width(&font, NAME_SIZE, &text);
-                if w <= b - a - 2.0 * slant - 6.0 {
+                if let Some((size, w, _)) = fit {
                     let tx = (a + b - w) / 2.0;
-                    picture.clear(
-                        tx - 3.0,
-                        mid - NAME_SIZE * 0.5,
-                        tx + w + 3.0,
-                        mid + NAME_SIZE * 0.5,
-                    );
-                    picture.text(&font, NAME_SIZE, tx, mid + NAME_SIZE * 0.35, &text);
+                    picture.clear(tx - 3.0, mid - size * 0.5, tx + w + 3.0, mid + size * 0.5);
+                    picture.text(&font, size, tx, mid + size * 0.35, &text);
                 }
             }
             continue;

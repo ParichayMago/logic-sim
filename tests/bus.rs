@@ -7,6 +7,7 @@ use egui_kittest::kittest::Queryable;
 use logic_sim::LogicSimApp;
 use logic_sim::circuit::{ComponentId, ComponentKind, InputPin, OutputPin, Pin};
 use logic_sim::export;
+use logic_sim::timing::{BusFormat, value_text};
 
 fn out(id: ComponentId, index: usize) -> OutputPin {
     OutputPin {
@@ -183,6 +184,77 @@ fn the_png_has_a_bus_row_with_the_count_written_in_it() {
     assert!(ink_between, "the number is written in the row");
 }
 
+#[test]
+fn binary_text_keeps_every_leading_zero() {
+    assert_eq!(value_text(3, BusFormat::Binary, Some(1)), "001");
+    assert_eq!(value_text(3, BusFormat::Binary, Some(0)), "000");
+    assert_eq!(value_text(3, BusFormat::Binary, Some(5)), "101");
+    assert_eq!(value_text(4, BusFormat::Binary, Some(2)), "0010");
+    assert_eq!(value_text(3, BusFormat::Decimal, Some(1)), "1");
+    assert_eq!(value_text(1, BusFormat::Binary, Some(1)), "1");
+    assert_eq!(value_text(3, BusFormat::Binary, None), "\u{2013}");
+}
+
+#[test]
+fn a_bus_switches_between_decimal_and_binary_and_keeps_the_choice() {
+    let (app, lab) = counter_app();
+    let mut h = harness_for(app);
+    h.state_mut().show_bus_in_timing(bits(&lab));
+    assert_eq!(h.state().timing.bus_format(0), Some(BusFormat::Decimal));
+    run(&mut h, &lab, 8);
+    h.state_mut().timing.click_step(7);
+    h.run();
+    h.get_by_label_contains("Y3 Y2 Y1=4").hover();
+
+    h.get_by_label("dec").click();
+    h.run();
+    assert_eq!(h.state().timing.bus_format(0), Some(BusFormat::Binary));
+    h.get_by_label_contains("Y3 Y2 Y1=100").hover();
+    h.get_by_label("Clear").click();
+    h.run();
+    assert_eq!(h.state().timing.bus_format(0), Some(BusFormat::Binary));
+
+    h.get_by_label("bin").click();
+    h.run();
+    assert_eq!(h.state().timing.bus_format(0), Some(BusFormat::Decimal));
+}
+
+#[test]
+fn signals_have_no_format_and_the_button_is_only_on_buses() {
+    let (app, lab) = counter_app();
+    let mut h = harness_for(app);
+    h.state_mut().show_in_timing(out(lab.y[0], 0));
+    h.run();
+    assert_eq!(h.state().timing.bus_format(0), None);
+    assert!(h.query_by_label("dec").is_none());
+}
+
+#[test]
+fn the_png_writes_binary_with_all_its_digits() {
+    let (app, lab) = counter_app();
+    let mut h = harness_for(app);
+    h.state_mut().show_bus_in_timing(bits(&lab));
+    run(&mut h, &lab, 16);
+    let ink_in_first_value = |h: &H| {
+        let snapshot = h.state().timing.snapshot(&h.state().circuit).unwrap();
+        let (picture, g) = export::render(&snapshot);
+        let (high, low) = (g.high_y(0) as u32 + 6, g.low_y(0) as u32 - 6);
+        let (x0, x1) = (g.column_left(0) as u32 + 8, g.column_left(1) as u32 - 8);
+        (high..low)
+            .flat_map(|y| (x0..x1).map(move |x| (x, y)))
+            .filter(|&(x, y)| picture.pixel(x, y) < 128)
+            .count()
+    };
+    let decimal = ink_in_first_value(&h);
+    h.state_mut().timing.set_bus_format(0, BusFormat::Binary);
+    let binary = ink_in_first_value(&h);
+    assert!(decimal > 0);
+    assert!(
+        binary > decimal * 2,
+        "000 has about three times the ink of 0: {binary} vs {decimal}"
+    );
+}
+
 /// `PREVIEW_PNG=/tmp/bus.png cargo test --test bus preview` writes a picture to look at.
 #[test]
 fn preview() {
@@ -198,7 +270,20 @@ fn preview() {
         h.state_mut().show_in_timing(pin);
     }
     h.state_mut().show_bus_in_timing(bits(&lab));
-    run(&mut h, &lab, 24);
+    run(
+        &mut h,
+        &lab,
+        std::env::var("PREVIEW_STEPS")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(24),
+    );
+    if std::env::var("PREVIEW_BINARY").is_ok() {
+        let bus_row = h.state().timing.rows() - 1;
+        h.state_mut()
+            .timing
+            .set_bus_format(bus_row, BusFormat::Binary);
+    }
     h.state_mut().timing.click_step(5);
     h.state_mut().timing.click_step(12);
     assert!(h.state_mut().export_png(path.into()));
