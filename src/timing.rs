@@ -33,6 +33,17 @@ struct Trace {
     levels: Vec<Option<bool>>,
 }
 
+/// Everything the picture needs, copied out of a [`Timing`].
+pub struct Snapshot {
+    /// One per row, top first.
+    pub names: Vec<String>,
+    /// Each row's level in every kept column, oldest first.
+    pub levels: Vec<Vec<Option<bool>>>,
+    /// The step of the first column.
+    pub first_step: usize,
+    pub markers: [Option<usize>; 2],
+}
+
 /// Zoom buttons and the like, applied the next time the diagram is drawn,
 /// when its width is known.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -161,6 +172,23 @@ impl Timing {
 
     pub fn column_width(&self) -> f32 {
         self.column_width
+    }
+
+    /// The whole recorded diagram, or `None` with no signals picked.
+    pub fn snapshot(&self, circuit: &Circuit) -> Option<Snapshot> {
+        if self.traces.is_empty() {
+            return None;
+        }
+        Some(Snapshot {
+            names: self
+                .traces
+                .iter()
+                .map(|t| signal_name(circuit, t.pin).unwrap_or_default())
+                .collect(),
+            levels: self.traces.iter().map(|t| t.levels.clone()).collect(),
+            first_step: self.total - self.kept,
+            markers: self.markers,
+        })
     }
 
     /// The steps the markers A and B sit on, if placed.
@@ -295,7 +323,9 @@ impl Timing {
     }
 
     /// Draws the toolbar and the diagram.
-    pub fn ui(&mut self, ui: &mut Ui, circuit: &Circuit) {
+    /// Returns true when the Export PNG button was clicked.
+    pub fn ui(&mut self, ui: &mut Ui, circuit: &Circuit) -> bool {
+        let mut export = false;
         ui.horizontal_wrapped(|ui| {
             ui.strong("Timing diagram");
             ui.menu_button("Signals", |ui| {
@@ -353,6 +383,16 @@ impl Timing {
             if markers.clicked() {
                 self.markers = [None; 2];
             }
+            let png = ui.add_enabled(
+                !self.traces.is_empty(),
+                egui::Button::new("Export PNG\u{2026}"),
+            );
+            if png
+                .on_hover_text("Save the whole diagram as a picture for a report")
+                .clicked()
+            {
+                export = true;
+            }
             ui.weak("Click: marker \u{b7} Drag or scroll: look back \u{b7} Ctrl+scroll: zoom");
         });
         self.readout(ui, circuit);
@@ -361,7 +401,7 @@ impl Timing {
                 "Pick signals with Signals above, or right-click a part and choose \
                  Show in timing diagram.",
             );
-            return;
+            return export;
         }
         egui::ScrollArea::vertical()
             .auto_shrink([false, true])
@@ -370,6 +410,7 @@ impl Timing {
                 ..Default::default()
             })
             .show(ui, |ui| self.diagram(ui, circuit));
+        export
     }
 
     /// The markers' steps, the signals' levels there and the distance between them.

@@ -12,6 +12,7 @@ use crate::circuit::{
     Circuit, ComponentId, ComponentKind, InputPin, OutputPin, Pin, RenameError, Wire,
 };
 use crate::draw;
+use crate::export;
 use crate::file;
 use crate::history::History;
 use crate::layout::{self, GRID, PIN_HIT_RADIUS};
@@ -29,6 +30,7 @@ const REDO: KeyboardShortcut =
     KeyboardShortcut::new(Modifiers::COMMAND.plus(Modifiers::SHIFT), Key::Z);
 const REDO_ALT: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::Y);
 const FILE_FILTER: &str = "Circuits";
+const PNG_FILTER: &str = "PNG images";
 const MAX_NAME_CHARS: usize = 24;
 
 const WIRE_HIT_DISTANCE: f32 = 5.0;
@@ -79,6 +81,8 @@ enum DialogPurpose {
     SaveAs {
         then: Option<Discard>,
     },
+    /// Write the timing diagram as a picture.
+    ExportPng,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -157,6 +161,7 @@ impl Default for LogicSimApp {
                 .add_file_filter_extensions(FILE_FILTER, vec!["json"])
                 .default_file_filter(FILE_FILTER)
                 .add_save_extension(FILE_FILTER, "json")
+                .add_save_extension(PNG_FILTER, "png")
                 .default_save_extension(FILE_FILTER),
             dialog_purpose: None,
             unsaved_prompt: None,
@@ -205,10 +210,14 @@ impl LogicSimApp {
 
         egui::Panel::top("toolbar").show(ui, |ui| self.toolbar(ui));
         egui::Panel::bottom("status").show(ui, |ui| self.status_bar(ui));
-        egui::Panel::bottom("timing")
+        let export = egui::Panel::bottom("timing")
             .resizable(true)
             .default_size(150.0)
-            .show(ui, |ui| self.timing.ui(ui, &self.circuit));
+            .show(ui, |ui| self.timing.ui(ui, &self.circuit))
+            .inner;
+        if export && !self.modal_open() {
+            self.show_export_dialog();
+        }
         egui::CentralPanel::no_frame().show(ui, |ui| self.canvas(ui));
 
         self.file_dialog_ui(ui);
@@ -449,9 +458,52 @@ impl LogicSimApp {
             Some(_) => self.file_name(),
             None => "circuit.json".to_owned(),
         };
-        self.file_dialog.config_mut().default_file_name = name;
+        let config = self.file_dialog.config_mut();
+        config.default_file_name = name;
+        config.default_save_extension = Some(FILE_FILTER.to_owned());
         self.file_dialog.save_file();
         self.dialog_purpose = Some(DialogPurpose::SaveAs { then });
+    }
+
+    fn show_export_dialog(&mut self) {
+        self.finish_rename(true);
+        self.point_dialog_at_current_folder();
+        let name = match &self.path {
+            Some(path) => path.file_stem().map_or_else(
+                || "timing-diagram".to_owned(),
+                |stem| format!("{}-timing", stem.to_string_lossy()),
+            ),
+            None => "timing-diagram".to_owned(),
+        };
+        let config = self.file_dialog.config_mut();
+        config.default_file_name = format!("{name}.png");
+        config.default_save_extension = Some(PNG_FILTER.to_owned());
+        self.file_dialog.save_file();
+        self.dialog_purpose = Some(DialogPurpose::ExportPng);
+    }
+
+    /// Writes the whole timing diagram to `path` (adding `.png` if it has no
+    /// extension) as dark lines on white. Returns false and shows an error if
+    /// there is nothing to draw or writing fails.
+    pub fn export_png(&mut self, mut path: PathBuf) -> bool {
+        if path.extension().is_none() {
+            path.set_extension("png");
+        }
+        let Some(snapshot) = self.timing.snapshot(&self.circuit) else {
+            self.error = Some("Pick some signals for the timing diagram first.".to_owned());
+            return false;
+        };
+        let (picture, _) = export::render(&snapshot);
+        match export::write_png(&picture, &path) {
+            Ok(()) => true,
+            Err(e) => {
+                self.error = Some(format!(
+                    "Couldn't save \u{201c}{}\u{201d}: {e}.",
+                    path.display()
+                ));
+                false
+            }
+        }
     }
 
     fn point_dialog_at_current_folder(&mut self) {
@@ -463,6 +515,9 @@ impl LogicSimApp {
     fn file_dialog_picked(&mut self, path: PathBuf) {
         match self.dialog_purpose.take() {
             Some(DialogPurpose::Open) => self.load(path),
+            Some(DialogPurpose::ExportPng) => {
+                self.export_png(path);
+            }
             Some(DialogPurpose::SaveAs { then }) => {
                 if self.save_as(path)
                     && let Some(action) = then

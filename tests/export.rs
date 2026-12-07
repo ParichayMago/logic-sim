@@ -1,0 +1,207 @@
+//! Saving the timing diagram as a PNG.
+
+mod common;
+
+use common::*;
+use egui::pos2;
+use egui_kittest::kittest::{By, Queryable};
+use logic_sim::LogicSimApp;
+use logic_sim::circuit::{ComponentId, ComponentKind, OutputPin};
+use logic_sim::export;
+use logic_sim::layout;
+
+fn out(id: ComponentId, index: usize) -> OutputPin {
+    OutputPin {
+        component: id,
+        index,
+    }
+}
+
+/// CLK drives a D flip-flop whose Q' feeds its own D, so Q is CLK divided by two.
+fn divider(steps: usize) -> (H, ComponentId, ComponentId) {
+    divider_in(harness(), steps)
+}
+
+fn divider_in(mut h: H, steps: usize) -> (H, ComponentId, ComponentId) {
+    let clk = place(&mut h, ComponentKind::Clock, pos2(100.0, 100.0));
+    let ff = place(&mut h, ComponentKind::Dff, pos2(300.0, 140.0));
+    let (from, to) = (
+        output_pin(&h, clk),
+        input_pin(&h, ff, ComponentKind::DFF_CLK),
+    );
+    drag(&mut h, from, to);
+    let c = h.state().circuit.component(ff).unwrap();
+    let qn = h
+        .state()
+        .to_screen(layout::output_pin_pos(c, ComponentKind::DFF_QN));
+    let d = input_pin(&h, ff, ComponentKind::DFF_D);
+    drag(&mut h, qn, d);
+    for pin in [out(clk, 0), out(ff, 0), out(ff, 1)] {
+        h.state_mut().show_in_timing(pin);
+    }
+    for _ in 0..steps {
+        h.state_mut().circuit.step_clock(clk);
+        h.state_mut().timing_step();
+    }
+    h.run();
+    (h, clk, ff)
+}
+
+fn decode(path: &std::path::Path) -> (png::OutputInfo, Vec<u8>) {
+    let decoder = png::Decoder::new(std::io::BufReader::new(std::fs::File::open(path).unwrap()));
+    let mut reader = decoder.read_info().unwrap();
+    let mut buf = vec![0; reader.output_buffer_size().unwrap()];
+    let info = reader.next_frame(&mut buf).unwrap();
+    (info, buf)
+}
+
+#[test]
+fn the_png_is_dark_lines_on_white_with_the_waveforms_in_the_right_places() {
+    let (mut h, _, _) = divider(12);
+    let snapshot = h.state().timing.snapshot(&h.state().circuit).unwrap();
+    let (picture, g) = export::render(&snapshot);
+
+    assert_eq!(picture.pixel(0, 0), 255, "white background");
+    assert_eq!(picture.pixel(picture.width - 1, picture.height - 1), 255);
+    assert!(picture.pixels.contains(&0), "dark lines");
+
+    // CLK is high in odd steps: low at step 0, high at step 1, and so on.
+    let mid = |column: usize| g.column_left(column) + g.column_width / 2.0;
+    let dark = |x: f32, y: f32| picture.pixel(x as u32, y as u32) < 80;
+    assert!(dark(mid(0), g.low_y(0)));
+    assert!(!dark(mid(0), g.high_y(0)));
+    assert!(dark(mid(1), g.high_y(0)));
+    assert!(!dark(mid(1), g.low_y(0)));
+    // Q' is always the opposite of Q.
+    for column in 0..13 {
+        assert_eq!(
+            dark(mid(column), g.high_y(1)),
+            dark(mid(column), g.low_y(2)),
+            "Q and Q' differ in column {column}"
+        );
+    }
+    // A step the wave rises at has a vertical edge on the column's left side.
+    let edge = g.column_left(1);
+    let between = (g.high_y(0) + g.low_y(0)) / 2.0;
+    assert!(dark(edge, between));
+    assert!(!dark(mid(1), between));
+
+    // The names and step numbers are drawn in the margin and the axis.
+    let non_white_in = |x0: f32, x1: f32, y0: f32, y1: f32| {
+        (y0 as u32..y1 as u32)
+            .flat_map(|y| (x0 as u32..x1 as u32).map(move |x| (x, y)))
+            .any(|(x, y)| picture.pixel(x, y) < 128)
+    };
+    for row in 0..3 {
+        let top = g.rows_top + row as f32 * g.row_height;
+        assert!(
+            non_white_in(0.0, g.plot_left - 10.0, top, top + g.row_height),
+            "row {row} has its name"
+        );
+    }
+    assert!(non_white_in(
+        g.column_left(10),
+        g.column_left(11),
+        g.rows_top - 36.0,
+        g.rows_top - 8.0
+    ));
+    h.run();
+}
+
+#[test]
+fn every_step_is_numbered_when_it_fits_and_thinned_out_when_it_does_not() {
+    let (h, _, _) = divider(20);
+    let snapshot = h.state().timing.snapshot(&h.state().circuit).unwrap();
+    assert_eq!(export::render(&snapshot).1.label_every, 1);
+
+    let (h, _, _) = divider(300);
+    let snapshot = h.state().timing.snapshot(&h.state().circuit).unwrap();
+    let (picture, g) = export::render(&snapshot);
+    assert!(g.label_every > 1);
+    assert!(picture.width < 4000, "stays a printable size");
+}
+
+#[test]
+fn markers_are_drawn_with_their_steps() {
+    let (mut h, _, _) = divider(30);
+    let plain = export::render(&h.state().timing.snapshot(&h.state().circuit).unwrap()).0;
+    h.state_mut().timing.click_step(11);
+    h.state_mut().timing.click_step(18);
+    let marked = export::render(&h.state().timing.snapshot(&h.state().circuit).unwrap()).0;
+    assert!(marked.height > plain.height, "room for the marker labels");
+}
+
+#[test]
+fn export_writes_a_grayscale_png_and_adds_the_extension() {
+    let (mut h, _, _) = divider(12);
+    let dir = tempfile::tempdir().unwrap();
+    assert!(h.state_mut().export_png(dir.path().join("lab")));
+    let (info, pixels) = decode(&dir.path().join("lab.png"));
+    assert_eq!(info.color_type, png::ColorType::Grayscale);
+    assert!(info.width > 400 && info.height > 150);
+    assert_eq!(pixels[0], 255);
+}
+
+#[test]
+fn nothing_to_export_without_signals() {
+    let mut h = harness();
+    let dir = tempfile::tempdir().unwrap();
+    assert!(!h.state_mut().export_png(dir.path().join("empty.png")));
+    assert!(h.state().error().is_some());
+    assert!(!dir.path().join("empty.png").exists());
+}
+
+#[test]
+fn an_unwritable_path_reports_an_error() {
+    let (mut h, _, _) = divider(3);
+    let dir = tempfile::tempdir().unwrap();
+    assert!(
+        !h.state_mut()
+            .export_png(dir.path().join("missing/dir/x.png"))
+    );
+    assert!(h.state().error().unwrap().contains("Couldn't save"));
+}
+
+#[test]
+fn export_png_asks_for_a_file_and_suggests_a_name_from_the_circuit() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = LogicSimApp::open_file(dir.path().join("counter.json"));
+    let (mut h, _, _) = divider_in(harness_with_file_dialog(app), 8);
+
+    h.get_by_label("Export PNG\u{2026}").click();
+    h.run();
+    h.get(
+        By::new()
+            .role(egui::accesskit::Role::TextInput)
+            .value("counter-timing.png"),
+    )
+    .set_text_value_accesskit("report");
+    h.run();
+    h.get(
+        By::new()
+            .role(egui::accesskit::Role::Button)
+            .label_contains("Save"),
+    )
+    .click();
+    h.run();
+
+    assert_eq!(h.state().error(), None);
+    let (info, _) = decode(&dir.path().join("report.png"));
+    assert_eq!(info.color_type, png::ColorType::Grayscale);
+}
+
+/// Writes a sample picture for looking at by eye: `PREVIEW_PNG=/tmp/x.png cargo test preview`.
+#[test]
+fn preview() {
+    let Ok(path) = std::env::var("PREVIEW_PNG") else {
+        return;
+    };
+    let steps = std::env::var("PREVIEW_STEPS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(30);
+    let (mut h, _, _) = divider(steps);
+    h.state_mut().timing.click_step(11);
+    h.state_mut().timing.click_step(18);
+    assert!(h.state_mut().export_png(path.into()));
+}

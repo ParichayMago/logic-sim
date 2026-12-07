@@ -63,6 +63,12 @@ If the file you name doesn't exist yet, you get an empty canvas and Save writes 
   start a new one.
   To look back, drag the diagram sideways or scroll over it; the view then stays put while
   new steps arrive, and Latest (or scrolling back to the end) follows the newest step again.
+  Export PNG… (in the panel) writes the whole diagram, from the first recorded step to the
+  newest, as a picture for a report: dark lines on white, with each signal's name and the
+  step numbers (every step when they fit, otherwise every 2nd, 5th, 10th, …, with a
+  grid line at every step). It doesn't depend on how you have zoomed or scrolled. Placed
+  markers are drawn too, with their steps and the distance between them. The suggested file
+  name comes from the circuit's file, such as `counter-timing.png`.
   Ctrl+scroll, a pinch, or the − and + buttons zoom around the pointer, and Fit zooms so every
   step is across the panel.
   To read exact steps, click a column to drop marker A: it highlights that step, shows its
